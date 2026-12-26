@@ -240,6 +240,32 @@ def test_other_dates_do_not_filter(query: str) -> None:
     assert _window(query) == (None, None)
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("What did CBA announce yesterday?", ("2026-07-14", "2026-07-15")),
+        ("What did CBA announce yesterday afternoon about its AGM?", ("2026-07-14", "2026-07-15")),
+        ("Yesterday, what did CBA announce?", ("2026-07-14", "2026-07-15")),
+        ("Summarise yesterday's announcements", ("2026-07-14", "2026-07-15")),
+        ("Did CBA announce a special dividend last week?", ("2026-07-06", "2026-07-13")),
+        ("Announcements from last week", ("2026-07-06", "2026-07-13")),
+        ("CBA news this month", ("2026-07-01", None)),
+        ("What has CBA announced over the past 7 days?", ("2026-07-08", "2026-07-16")),
+        ("What has CBA announced since last week?", ("2026-07-06", None)),
+        ("What did CBA announce before this month?", (None, "2026-07-01")),
+        ("What did CBA announce about yesterday's AGM?", (None, None)),
+        ("What did CBA announce about yesterday’s AGM?", (None, None)),
+        ("What did CBA announce about the outage yesterday?", (None, None)),
+        ("Did CBA announce that its AGM was held last week?", (None, None)),
+        ("Did CBA announce profit growth over last year?", (None, None)),
+        ("What did CBA say about its buy-back announced last week?", (None, None)),
+        ("What did CBA announce about yesterday's AGM today?", (None, None)),
+    ],
+)
+def test_relative_dates_need_the_same_link_to_a_release(query: str, expected: tuple[str | None, str | None]) -> None:
+    assert _window(query) == expected
+
+
 def test_contradictory_window_is_dropped() -> None:
     assert _window("What did BHP announce since June 2026 and before March 2026?") == (None, None)
     assert _window("What has BHP announced since June 2026 about the mine fire in March 2026?") == ("2026-06-01", None)
@@ -364,13 +390,85 @@ def test_comparison_of_known_companies_needs_no_llm(fake_llm: Any, query: str) -
     assert client.calls == []
 
 
-@pytest.mark.parametrize("reply", ["no idea", '["CBA"]', '{"asx_codes": "CBA", "released_from": 5}', "{broken}"])
-def test_unusable_llm_reply_leaves_the_regex_filter(fake_llm: Any, reply: str) -> None:
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I cannot determine the dates.",
+        "",
+        '["CBA"]',
+        "{broken}",
+        '{"asx_codes": "CBA"}',
+        '{"asx_codes": [5]}',
+        '{"released_from": 5}',
+        '{"released_from": "early 2025"}',
+        '{"released_from": "2025-06-30", "released_to": "2025-01-01"}',
+    ],
+)
+def test_unusable_llm_reply_is_a_failure_that_keeps_the_regex_filter(fake_llm: Any, reply: str) -> None:
     fake_llm(reply)
     f = extract_filter("What did BHP announce in the first half of 2025?", now=NOW)
     assert f.asx_codes == {"BHP"} and not f.has_dates
+    assert f.llm_failed
+
+
+@pytest.mark.parametrize("reply", ["{}", '{"asx_codes": null, "released_from": null}'])
+def test_llm_may_have_nothing_to_add(fake_llm: Any, reply: str) -> None:
+    fake_llm(reply)
+    f = extract_filter("What did BHP announce in the first half of 2025?", now=NOW)
+    assert f.asx_codes == {"BHP"} and not f.llm_failed
+
+
+def test_failed_company_lookup_widens_to_all_companies_but_keeps_the_dates(fake_llm: Any) -> None:
+    fake_llm("no idea")
+    f = extract_filter("What did CBA and Bendigo Bank announce in March 2026?", now=NOW)
+    assert f.asx_codes == set() and f.has_dates
+    assert f.llm_failed
+
+
+def test_unusable_ticker_counts_as_an_unresolved_company(fake_llm: Any) -> None:
+    fake_llm('{"asx_codes": ["CBA", "BENDIGO"]}')
+    assert extract_filter("What did CBA and Bendigo Bank announce?", now=NOW).asx_codes == set()
 
 
 def test_llm_api_error_leaves_the_regex_filter(fake_llm: Any) -> None:
     fake_llm(anthropic.APIConnectionError(request=httpx2.Request("POST", "https://example.invalid")))
     assert extract_filter("What did BHP announce in the first half of 2025?", now=NOW).asx_codes == {"BHP"}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What did CBA and Bendigo Bank announce?",
+        "What did Bendigo Bank and CBA announce?",
+        "What did Commonwealth Bank, Bendigo Bank and NAB announce?",
+        "What have CBA, NAB & Bendigo Bank said about dividends?",
+        "What did Commonwealth Bank (CBA) and Bendigo Bank (BEN) announce?",
+        "What did Bendigo Bank (BEN) and ASX:CBA announce?",
+        "What did CBA and Bank of Queensland announce?",
+        "What were CBA's and Bendigo Bank's profits?",
+        "What did the big-4 banks and Bendigo Bank announce?",
+        "What did CBA as well as Bendigo Bank announce?",
+    ],
+)
+def test_list_never_hides_an_unrecognised_company(fake_llm: Any, query: str) -> None:
+    fake_llm('{"asx_codes": ["CBA"], "unknown_companies": ["Bendigo Bank"]}')
+    assert extract_filter(query, now=NOW).asx_codes == set()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What did CBA and NAB announce?",
+        "What did Westpac Banking Corporation and ANZ announce about dividends?",
+        "What did CBA announce about Matthew Comyn?",
+        "What were CBA's CET1 and NPAT?",
+        "What did BHP and Rio Tinto announce?",
+        "What did CBA say about its dividend and Bankwest?",
+        "What did CBA say about its buy-back - and Tier 1 capital?",
+        "In March, CBA announced what?",
+    ],
+)
+def test_list_of_known_companies_needs_no_llm(fake_llm: Any, query: str) -> None:
+    client = fake_llm("{}")
+    assert extract_filter(query, now=NOW).asx_codes
+    assert client.calls == []
