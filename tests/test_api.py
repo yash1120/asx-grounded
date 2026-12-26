@@ -51,7 +51,7 @@ def config() -> Settings:
 def harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: Settings) -> Iterator[Harness]:
     monkeypatch.chdir(tmp_path)  # cache and data paths are relative
     monkeypatch.setattr(main, "get_settings", lambda: config)
-    monkeypatch.setattr(main, "HybridRetriever", lambda path: SimpleNamespace(_docs=["doc"]))
+    monkeypatch.setattr(main, "HybridRetriever", lambda path: SimpleNamespace(_docs=["doc"], known_codes=frozenset()))
     monkeypatch.setattr(main, "CrossEncoderReranker", lambda: SimpleNamespace())
     monkeypatch.setattr(main._State, "rate_limiter", RateLimiter())
     monkeypatch.setattr(main._State, "budget", DailyBudget())
@@ -102,6 +102,28 @@ def test_cache_key_covers_everything_that_changes_the_answer(
     monkeypatch.setattr(main, "datetime", SimpleNamespace(now=lambda tz: SimpleNamespace(date=lambda: "tomorrow")))
     harness.ask()
     assert len(harness.calls) == 8
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("What did asx:all announce in March 2026?", "What did ASX:ALL announce in March 2026?"),
+        ("What did origin report?", "What did Origin report?"),
+    ],
+)
+@pytest.mark.parametrize("swap", [False, True])
+def test_questions_with_different_filters_do_not_share_an_answer(
+    harness: Harness, first: str, second: str, swap: bool
+) -> None:
+    for question in (second, first) if swap else (first, second):
+        assert "cached" not in harness.ask(question=question).json()["retrieval_debug"]
+    assert len(harness.calls) == 2
+
+
+@pytest.mark.parametrize("variant", ["WHAT DID CBA ANNOUNCE IN MARCH 2026", "what did cba announce in march 2026?!"])
+def test_case_variants_with_the_same_filter_still_hit(harness: Harness, variant: str) -> None:
+    harness.ask(question="What did CBA announce in March 2026?")
+    assert harness.ask(question=variant).json()["retrieval_debug"]["cached"] is True
 
 
 @pytest.mark.parametrize(

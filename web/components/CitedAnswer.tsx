@@ -44,20 +44,41 @@ function CitationPill({ id, citation, company }: { id: string; citation?: Citati
   );
 }
 
-/** Where each claim sits in the answer. Claims arrive in the order they appear. */
-function locate(answer: string, claims: string[]): Range[] {
+/** Whether the sentence containing answer[start, end) carries a citation to a known source. */
+function hasCitation(answer: string, start: number, end: number, isKnown: (id: string) => boolean): boolean {
+  let rest = answer.slice(end).split("\n", 1)[0];
+  if (!/[.!?]$/.test(answer.slice(start, end))) {
+    // The match stops mid-sentence: look through to the end of that sentence.
+    const sentence = /^.*?(?:[.!?](?=\s|\[|$)|$)/.exec(rest)?.[0] ?? "";
+    if (citedIds(sentence).some(isKnown)) return true;
+    rest = rest.slice(sentence.length);
+  }
+  // Citations placed after the full stop belong to the sentence before them.
+  return citedIds(/^(?:\s*\[[^[\]]+\])*/.exec(rest)?.[0] ?? "").some(isKnown);
+}
+
+function citedIds(text: string): string[] {
+  return Array.from(text.matchAll(/\[([^[\]]+)\]/g)).flatMap((m) => m[1].split(",").map((id) => id.trim()));
+}
+
+/**
+ * Where each uncited claim sits in the answer. Claims arrive in the order they appear.
+ * The same words can also appear with a citation, so those occurrences are skipped.
+ */
+function locate(answer: string, claims: string[], isKnown: (id: string) => boolean): Range[] {
   const ranges: Range[] = [];
   let from = 0;
   for (const claim of claims) {
     // Prefer a hit that starts a sentence: the same words may end a longer one.
     let start = -1;
     for (let i = answer.indexOf(claim, from); i !== -1; i = answer.indexOf(claim, i + 1)) {
+      if (hasCitation(answer, i, i + claim.length, isKnown)) continue;
+      if (start === -1) start = i;
       if (/(^|\n|[.!?\]]\s)\s*$/.test(answer.slice(0, i))) {
         start = i;
         break;
       }
     }
-    if (start === -1) start = answer.indexOf(claim, from);
     if (start === -1) continue;
     from = start + claim.length;
     ranges.push({ start, end: from });
@@ -86,7 +107,7 @@ export function CitedAnswer({
   const uncited = uncitedClaims ?? [];
   const byId = new Map(citations.map((c) => [c.chunk_id, c]));
   const isCitation = (id: string) => byId.has(id) || (CHUNK_ID.test(id) && !CLOCK_TIME.test(id));
-  const marks = locate(answer, uncited);
+  const marks = locate(answer, uncited, (id) => byId.has(id));
 
   const withPills = (text: string): ReactNode =>
     text.split(/(\[[^[\]]+\])/g).map((part, i) => {
