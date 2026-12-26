@@ -90,7 +90,7 @@ uvicorn asx_grounded.api.main:app --reload --port 8000
 # 5. Run the eval
 python -m asx_grounded.eval.run_eval
 
-# 6. (Optional) UI
+# 6. (Optional) UI. Needs Node 20.19+, 22.13+ or 24+
 cd web && npm install && npm run dev
 ```
 
@@ -123,7 +123,7 @@ user query → metadata filter (regex + LLM fallback)
 | Agent | [`agent/`](src/asx_grounded/agent) | Citation-forced prompt; regex + optional LLM citation verifier |
 | API | [`api/main.py`](src/asx_grounded/api/main.py) | FastAPI; loads retriever + reranker at startup |
 | Eval | [`eval/`](src/asx_grounded/eval) | Opus 4.7 judge; stratified scoreboard JSON |
-| UI | [`web/`](web) | Next.js 14 + Tailwind; renders citation pills + scoreboard |
+| UI | [`web/`](web) | Next.js 16 + Tailwind; renders citation pills + scoreboard |
 
 See [docs/architecture.md](docs/architecture.md) for the full module contracts and [docs/decisions.md](docs/decisions.md) for stack ADRs.
 
