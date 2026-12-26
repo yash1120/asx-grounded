@@ -97,7 +97,9 @@ eval (offline): same path, scored by Claude Opus 4.7 → scoreboard.json
 | Failure mode | Defence |
 |---|---|
 | ASX API returns 5xx / changes shape | tenacity retry; per-code failures don't poison the run |
-| PDF is scanned (image-only) | OCR'd per page with Tesseract; skipped with a warning if Tesseract is missing |
+| PDF is scanned (image-only) | OCR'd per page with Tesseract |
+| PDF is corrupt, or OCR fails | chunks already indexed for the unread pages are kept in both indexes; the run finishes and lists the announcement in a `WARNING` |
+| Rebuild from the wrong or a partial data folder | refused if it would delete more than 20% of the index; `--allow-shrink` overrides |
 | ASX listing is incomplete | falls back to the latest-5 endpoint and prints an `INCOMPLETE` warning |
 | Qdrant is unreachable | BM25-only retrieval, logged and exposed as `vector_search_failed` |
 | Model fabricates a citation | regex extractor drops any chunk_id not in the retrieved set |
