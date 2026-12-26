@@ -1,6 +1,6 @@
-# Secrets
-.env
-.env.*
+# Secrets, at any depth: a bare .env only matches the context root.
+**/.env
+**/.env.*
 
 .git
 .github

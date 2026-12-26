@@ -22,7 +22,12 @@ primary_region = "syd"
   [http_service.concurrency]
     type = "requests"
     soft_limit = 2
-    hard_limit = 8
+    hard_limit = 4
+
+  # Nothing is sent until the answer is complete, and reranking alone can take from
+  # 19 s to over 90 s on 2 cores (see below), longer when requests overlap.
+  [http_service.http_options]
+    idle_timeout = 300
 
   [[http_service.checks]]
     method = "GET"
@@ -31,14 +36,17 @@ primary_region = "syd"
     timeout = "5s"
     grace_period = "60s"
 
-# Memory, estimated from float32 parameter counts (not yet measured on Fly):
-#   bge-large-en-v1.5    335M params  ~1.3 GB
-#   bge-reranker-large   560M params  ~2.2 GB
-#   Python, torch, corpus             ~1 GB
-#   inference buffers                 ~0.5-1 GB per request in flight
-# That is about 5 GB at rest and busy with one request: 2 GB cannot load the models
-# and 4 GB leaves no headroom. Shared CPUs are throttled to a fraction of a core
-# under sustained load, which reranking 50 candidates would hit, hence performance.
+# Memory, measured in the linux/arm64 image with 2 CPUs, 512 chunks, bge-large-en-v1.5
+# and bge-reranker-large (bge-reranker-base needs about 1.1 GB less), GB = 2^30 bytes (not yet measured on Fly or on amd64):
+#   API idle, models not loaded yet          ~0.2 GB (they load on the first question)
+#   process RSS after three questions         3.6 GB
+#   peak RSS, one / two questions at once     4.0 / 4.6 GB
+# RSS counts only the weight pages in use. The weight files are memory-mapped and
+# total 3.3 GB on disk; private memory comes on top and peaked at 1.5 GB with one
+# question and 2.1 GB with two, so allow about 6 GB for two. 4 GB would keep
+# re-reading weights from disk.
+# Reranking 50 candidates on 2 cores took 94-111 s with bge-reranker-large and about
+# 19 s with bge-reranker-base; retrieval took under 1 s. Shared CPUs are throttled under sustained load, hence performance.
 # Keep this to one machine (`fly scale count 1`): rate limits, the daily budget and
 # the query cache are per machine.
 [[vm]]
