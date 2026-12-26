@@ -31,7 +31,7 @@ Five design choices distinguish this from a generic RAG demo.
 
 ASX announcement language is half regulatory boilerplate ("Appendix 4D", "substantial holder notice") and half free-form business prose. A pure embedding-based retriever under-weights the regulatory phrases; a pure BM25 retriever misses paraphrases.
 
-`asx-grounded` runs both in parallel, fuses with **Reciprocal Rank Fusion (k=60)**, then reranks the top-50 candidates with a **BGE cross-encoder** to keep the top-8. The reranker is the slowest retrieval step (about 2-5 s for 50 candidates on an Apple-silicon Mac, and slower on a small CPU server); its precision benefit has not been measured yet.
+`asx-grounded` runs both in parallel, fuses with **Reciprocal Rank Fusion (k=60)**, then reranks the top-50 candidates with a **BGE cross-encoder** to keep the top-8. The reranker is the slowest retrieval step (about 4 s for 50 candidates on two CPU cores); its precision benefit has not been measured yet.
 
 ### 2. Citation enforcement, not citation suggestion
 

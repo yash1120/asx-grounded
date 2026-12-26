@@ -36,7 +36,7 @@ from asx_grounded.cache import QueryCache, cache_version, corpus_version_from_pa
 from asx_grounded.config import get_settings
 from asx_grounded.models import QueryResponse
 from asx_grounded.pipeline import answer_question
-from asx_grounded.retrieval import filters
+from asx_grounded.retrieval import filters, hybrid, recency, rerank
 from asx_grounded.retrieval.hybrid import HybridRetriever
 from asx_grounded.retrieval.rerank import CrossEncoderReranker
 
@@ -207,8 +207,10 @@ def _upstream_error(exc: Exception) -> HTTPException:
 
 @lru_cache(maxsize=1)
 def _answer_source() -> str:
-    # Whole modules: the prompt, filter extraction and citation handling all shape the answer.
-    return "".join(inspect.getsource(m) for m in (prompts, filters, verify_citations, pipeline))
+    # Whole modules: the prompt, retrieval and citation handling all shape the answer.
+    return "".join(
+        inspect.getsource(m) for m in (prompts, filters, hybrid, recency, rerank, verify_citations, pipeline)
+    )
 
 
 def _answer_version(req: QueryRequest) -> str:
@@ -218,6 +220,7 @@ def _answer_version(req: QueryRequest) -> str:
         _State.corpus_version,
         s.generator_model,
         s.embedding_model,
+        s.reranker_model,
         s.qdrant_collection,
         s.retrieval_top_k,
         s.rerank_top_k,
