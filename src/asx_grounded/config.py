@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     retrieval_top_k: int = 50
     rerank_top_k: int = 8
-    min_relevance_score: float = 0.30
+    min_relevance_score: float = 0.01  # drops clearly unrelated text only; weak matches are left to the model to refuse
 
     asx_user_agent: str = "asx-grounded/0.1 (research)"
     asx_rate_limit_per_sec: float = 1.0
@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     allowed_origins: str = "http://localhost:3000"
+    rate_limit_per_min: int = 10  # per client IP on /query; 0 disables
+    daily_query_budget: int = 500  # uncached generations per UTC day; 0 disables
+    trust_proxy_headers: bool = False  # honour Fly-Client-IP; only enable behind Fly's proxy
+    query_cache_enabled: bool = True
 
 
 @lru_cache(maxsize=1)

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from asx_grounded.ingestion.ocr import ocr_pdf
+from asx_grounded.ingestion.ocr import fill_scanned_pages, ocr_pdf
 from asx_grounded.ingestion.parse_pdf import ParsedPage, ParsedPdf
 
 
@@ -177,3 +177,32 @@ def test_boilerplate_only_page_scrubbed_to_empty(monkeypatch: pytest.MonkeyPatch
     assert len(result.pages) == 1
     assert result.pages[0].text == ""
     assert result.image_only is True
+
+
+# --------------------------------------------------------------------------- #
+# fill_scanned_pages: only pages without a text layer are OCR'd.
+# --------------------------------------------------------------------------- #
+def _mixed() -> ParsedPdf:
+    pages = [ParsedPage(1, "Native text."), ParsedPage(2, "", needs_ocr=True), ParsedPage(3, "")]
+    return ParsedPdf(ann_id="MIX", pages=pages, total_chars=12, image_only=False)
+
+
+def test_fill_scanned_pages_only_touches_flagged_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_engine(monkeypatch, ["ocr one", "ocr two", "ocr three"])
+    filled = fill_scanned_pages(_mixed(), Path("x.pdf"))
+    assert [p.text for p in filled.pages] == ["Native text.", "ocr two", ""]
+    assert filled.total_chars == len("Native text.ocr two")
+
+
+def test_fill_scanned_pages_ocrs_every_page_of_image_only_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_engine(monkeypatch, ["ocr one", "ocr two"])
+    parsed = ParsedPdf("SCAN", [ParsedPage(1, ""), ParsedPage(2, "")], total_chars=0, image_only=True)
+    filled = fill_scanned_pages(parsed, Path("x.pdf"))
+    assert [p.text for p in filled.pages] == ["ocr one", "ocr two"]
+    assert not filled.image_only
+
+
+def test_fill_scanned_pages_keeps_native_text_when_ocr_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_engine(monkeypatch, ["", "", ""])
+    parsed = _mixed()
+    assert fill_scanned_pages(parsed, Path("x.pdf")) == parsed

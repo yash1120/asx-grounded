@@ -7,23 +7,34 @@ only this file needs updating.
 CLI usage::
 
     python -m asx_grounded.ingestion.fetch_asx --codes CBA,BHP,WBC --days 30
+    python -m asx_grounded.ingestion.fetch_asx --universe asx50 --days 365
+
+Listing strategy: the obvious ``companies/{code}/announcements`` endpoint only ever returns the latest
+5 items and ignores ``count``/``page``. The ``markets/announcements`` endpoint does paginate and takes a
+start date, but filters by ``entityXids[]``: the ``xidEntity`` from the search endpoint, *not* the
+``xid`` in the company listing (which silently matches nothing). If the entity id can't be resolved we
+fall back to the 5-item endpoint and report the result as truncated.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
+import re
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
 import structlog
 import typer
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from asx_grounded.config import get_settings
+from asx_grounded.ingestion._io import atomic_write
+from asx_grounded.ingestion.universe import ASX50_AS_OF, load_asx50
 from asx_grounded.models import Announcement, AnnouncementType
 
 log = structlog.get_logger()
@@ -33,9 +44,52 @@ app = typer.Typer(help="Fetch ASX announcements + PDFs.")
 # As of 2026, ASX's old www.asx.com.au/asx/1/company/{code}/announcements endpoint returns 404.
 # Live data is served by the Markit Digital backend. Citations link to the human-readable ASX
 # viewer page (displayAnnouncement.do) so deep-links work for end users.
-ASX_LISTING_URL = "https://asx.api.markitdigital.com/asx-research/1.0/companies/{code}/announcements"
+ASX_LISTING_URL = "https://asx.api.markitdigital.com/asx-research/1.0/markets/announcements"
+ASX_SEARCH_URL = "https://asx.api.markitdigital.com/asx-research/1.0/search/predictive"
+ASX_LATEST_URL = "https://asx.api.markitdigital.com/asx-research/1.0/companies/{code}/announcements"
 ASX_PDF_URL_TEMPLATE = "https://asx.api.markitdigital.com/asx-research/1.0/file/{key}"
 ASX_PAGE_URL_TEMPLATE = "https://www.asx.com.au/asx/statistics/displayAnnouncement.do?display=pdf&idsId={key}"
+
+PAGE_SIZE = 100
+MAX_PAGES = 50  # safety cap: 5,000 announcements per company per run
+
+_CODE_RE = re.compile(r"[A-Z0-9]{3,6}")
+_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")  # document keys become file names
+
+
+@dataclass(slots=True)
+class Listing:
+    """Announcement items for one company. ``truncated`` means some may be missing."""
+
+    company_name: str
+    items: list[dict[str, Any]] = field(default_factory=list)
+    truncated: bool = False
+
+
+@dataclass(slots=True)
+class FetchReport:
+    announcements: list[Announcement] = field(default_factory=list)
+    truncated_codes: list[str] = field(default_factory=list)
+    failed_pdfs: list[str] = field(default_factory=list)
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Retry transport errors, 429 and 5xx; any other 4xx is permanent."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return isinstance(exc, httpx.TransportError)
+
+
+def _is_pdf(head: bytes) -> bool:
+    # The PDF spec's implementation notes allow leading junk before the header within the first 1 KiB.
+    return b"%PDF-" in head[:1024]
+
+
+def _is_valid_pdf_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    with path.open("rb") as fh:
+        return _is_pdf(fh.read(1024))
 
 
 class RateLimiter:
@@ -68,41 +122,88 @@ class AsxClient:
         await self._client.aclose()
 
     @retry(
-        retry=retry_if_exception_type((httpx.HTTPError,)),
+        retry=retry_if_exception(_is_retryable),
         stop=stop_after_attempt(4),
         wait=wait_exponential(multiplier=1, min=1, max=20),
         reraise=True,
     )
     async def _get(self, url: str, **params: Any) -> httpx.Response:
         await self._limiter.acquire()
-        resp = await self._client.get(url, params=params)
+        resp = await self._client.get(url, params=params or None)
         resp.raise_for_status()
         return resp
 
-    async def list_announcements(self, code: str, count: int = 50) -> dict[str, Any]:
-        """Fetch the Markit Digital announcement envelope for ``code``.
+    async def _get_data(self, url: str, **params: Any) -> dict[str, Any]:
+        """GET a Markit envelope and return its ``data`` object, raising ValueError on a bad shape."""
+        body = (await self._get(url, **params)).json()
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise ValueError("unexpected response shape")
+        return data
 
-        Returns a dict with ``company_name`` and ``items`` (always present, possibly empty).
-        The envelope shape on success is ``{"data": {"displayName": ..., "items": [...]}}``.
+    async def _resolve_entity(self, code: str) -> tuple[int, str] | None:
+        """Look up the ``(xidEntity, display name)`` that the paginated listing filters on."""
+        data = await self._get_data(ASX_SEARCH_URL, searchText=code)
+        for item in data["items"]:
+            if item.get("symbol") == code and item.get("xidEntity"):
+                return item["xidEntity"], item.get("displayName") or code
+        return None
+
+    async def list_announcements(self, code: str, since: datetime) -> Listing:
+        """List every announcement for ``code`` released at or after ``since``, newest first.
+
+        Never raises on HTTP or shape errors: whatever was collected comes back with ``truncated=True``.
         """
-        url = ASX_LISTING_URL.format(code=code.upper())
-        empty: dict[str, Any] = {"company_name": code.upper(), "items": []}
+        code = code.upper()
         try:
-            resp = await self._get(url, count=count)
-            body = resp.json()
-        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            entity = await self._resolve_entity(code)
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("asx.entity_lookup.failed", code=code, error=str(exc))
+            entity = None
+        if entity is None:
+            return await self._list_latest(code)
+
+        entity_id, company_name = entity
+        items: dict[str, dict[str, Any]] = {}  # keyed to drop repeats if new items shift the pages
+        seen = 0
+        reason = "page_cap_reached"
+        for page in range(MAX_PAGES):
+            try:
+                data = await self._get_data(
+                    ASX_LISTING_URL,
+                    **{
+                        "entityXids[]": entity_id,
+                        "page": page,
+                        "itemsPerPage": PAGE_SIZE,
+                        # Dates are day-granular in an undocumented timezone: pad, then filter exactly.
+                        "dateStart": (since - timedelta(days=1)).date().isoformat(),
+                    },
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                reason = f"page {page} failed: {exc}"
+                break
+            batch = data["items"]
+            seen += len(batch)
+            for item in batch:
+                items.setdefault(str(item.get("documentKey")), item)
+            total = data.get("count")
+            if not batch or (isinstance(total, int) and seen >= total):
+                if isinstance(total, int) and seen < total:
+                    reason = f"listing ended at {seen} of {total} items"
+                    break
+                return Listing(company_name, list(items.values()))
+        log.warning("asx.listing.truncated", code=code, fetched=len(items), reason=reason)
+        return Listing(company_name, list(items.values()), truncated=True)
+
+    async def _list_latest(self, code: str) -> Listing:
+        """Fallback listing: the latest 5 announcements only, so always marked truncated."""
+        try:
+            data = await self._get_data(ASX_LATEST_URL.format(code=code))
+        except (httpx.HTTPError, ValueError) as exc:
             log.warning("asx.listing.failed", code=code, error=str(exc))
-            return empty
-        if not isinstance(body, dict):
-            return empty
-        data = body.get("data") or {}
-        if not isinstance(data, dict):
-            return empty
-        items = data.get("items") or []
-        return {
-            "company_name": data.get("displayName") or code.upper(),
-            "items": items if isinstance(items, list) else [],
-        }
+            return Listing(code, truncated=True)
+        log.warning("asx.listing.truncated", code=code, fetched=len(data["items"]), reason="latest-5 fallback")
+        return Listing(data.get("displayName") or code, data["items"], truncated=True)
 
     async def download_pdf(self, url: str, dest: Path) -> bool:
         try:
@@ -110,8 +211,11 @@ class AsxClient:
         except httpx.HTTPError as exc:
             log.warning("asx.pdf.failed", url=url, error=str(exc))
             return False
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(resp.content)
+        if not _is_pdf(resp.content):
+            log.warning("asx.pdf.not_a_pdf", url=url, content_type=resp.headers.get("content-type"))
+            return False
+        with atomic_write(dest) as fh:
+            fh.write(resp.content)
         return True
 
 
@@ -138,13 +242,15 @@ def _parse_item(item: dict[str, Any], code: str, company_name: str) -> Announcem
     """
     try:
         document_key = (item.get("documentKey") or "").strip()
-        if not document_key:
+        if not _KEY_RE.fullmatch(document_key):
             return None
         headline = (item.get("headline") or "").strip() or "Untitled"
         released = item.get("date")
         if not released:
             return None
         released_at = datetime.fromisoformat(released.replace("Z", "+00:00"))
+        if released_at.tzinfo is None:
+            released_at = released_at.replace(tzinfo=UTC)
         is_ps = bool(item.get("isPriceSensitive", False))
         return Announcement(
             ann_id=document_key,
@@ -158,7 +264,7 @@ def _parse_item(item: dict[str, Any], code: str, company_name: str) -> Announcem
             asx_page_url=ASX_PAGE_URL_TEMPLATE.format(key=document_key),
             pages=0,  # not exposed by the listing; could be backfilled at parse time
         )
-    except (KeyError, ValueError, TypeError) as exc:
+    except (AttributeError, ValueError, TypeError) as exc:
         log.warning("asx.parse.failed", code=code, error=str(exc))
         return None
 
@@ -168,57 +274,107 @@ async def fetch_for_code(
     code: str,
     out_dir: Path,
     since: datetime,
-) -> list[Announcement]:
-    payload = await client.list_announcements(code)
-    company_name = payload["company_name"]
-    out: list[Announcement] = []
-    for item in payload["items"]:
-        ann = _parse_item(item, code, company_name)
+    skip_primary: frozenset[str] = frozenset(),
+) -> FetchReport:
+    """Fetch one company's listing and PDFs.
+
+    A notice can be listed under two companies (e.g. CBA lodging a substantial-holder notice about
+    KAR). It is skipped here when its primary company is in ``skip_primary``, i.e. fetched separately.
+    """
+    code = code.upper()
+    listing = await client.list_announcements(code, since)
+    report = FetchReport(truncated_codes=[code] if listing.truncated else [])
+    for item in listing.items:
+        primary = item.get("symbol") or code
+        if primary != code and primary in skip_primary:
+            continue
+        ann = _parse_item(item, code, listing.company_name)
         if ann is None or ann.released_at < since:
             continue
-        pdf_dest = out_dir / "pdfs" / code.upper() / f"{ann.ann_id}.pdf"
-        if not pdf_dest.exists():
-            ok = await client.download_pdf(ann.pdf_url, pdf_dest)
-            if not ok:
-                continue
-        out.append(ann)
+        pdf_dest = out_dir / "pdfs" / code / f"{ann.ann_id}.pdf"
+        if not _is_valid_pdf_file(pdf_dest) and not await client.download_pdf(ann.pdf_url, pdf_dest):
+            report.failed_pdfs.append(ann.ann_id)
+            continue
+        report.announcements.append(ann)
         log.info("ingest.fetched", code=code, ann_id=ann.ann_id, headline=ann.headline[:60])
-    return out
+    return report
 
 
-async def fetch_all(codes: list[str], days: int, out_dir: Path) -> list[Announcement]:
+async def fetch_all(codes: list[str], days: int, out_dir: Path) -> FetchReport:
+    """Fetch every code, merging into the manifest after each so an aborted run keeps its progress."""
     settings = get_settings()
     since = datetime.now(UTC) - timedelta(days=days)
     client = AsxClient(settings.asx_user_agent, settings.asx_rate_limit_per_sec)
+    total = FetchReport()
     try:
-        results: list[Announcement] = []
         for code in codes:
-            results.extend(await fetch_for_code(client, code, out_dir, since))
-        return results
+            report = await fetch_for_code(client, code, out_dir, since, skip_primary=frozenset(codes))
+            _write_manifest(report.announcements, out_dir)
+            total.announcements.extend(report.announcements)
+            total.truncated_codes.extend(report.truncated_codes)
+            total.failed_pdfs.extend(report.failed_pdfs)
+        return total
     finally:
         await client.aclose()
 
 
+def load_manifest(manifest: Path) -> dict[str, Announcement]:
+    """Read ``announcements.jsonl`` as ``{ann_id: Announcement}``; empty if it doesn't exist."""
+    if not manifest.exists():
+        return {}
+    with manifest.open(encoding="utf-8") as fh:
+        anns = [Announcement.model_validate_json(line) for line in fh if line.strip()]
+    return {ann.ann_id: ann for ann in anns}
+
+
 def _write_manifest(announcements: list[Announcement], out_dir: Path) -> Path:
+    """Merge ``announcements`` into the manifest by ``ann_id``; new metadata wins."""
     manifest = out_dir / "announcements.jsonl"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with manifest.open("w", encoding="utf-8") as fh:
-        for ann in announcements:
-            fh.write(ann.model_dump_json() + "\n")
+    merged = load_manifest(manifest) | {ann.ann_id: ann for ann in announcements}
+    with atomic_write(manifest) as fh:
+        for ann in merged.values():
+            fh.write((ann.model_dump_json() + "\n").encode())
     return manifest
+
+
+class Universe(StrEnum):
+    ASX50 = "asx50"
+
+
+def _resolve_codes(codes: str | None, universe: Universe | None) -> list[str]:
+    if (codes is None) == (universe is None):
+        raise typer.BadParameter("pass exactly one of --codes or --universe")
+    if codes is None:
+        return list(load_asx50())
+    # dict.fromkeys: de-duplicate, keep order
+    out = list(dict.fromkeys(c.strip().upper() for c in codes.split(",") if c.strip()))
+    bad = [c for c in out if not _CODE_RE.fullmatch(c)]
+    if bad or not out:
+        raise typer.BadParameter(f"invalid ASX codes: {', '.join(bad) or '(none given)'}")
+    return out
 
 
 @app.command()
 def cli(
-    codes: Annotated[str, typer.Option("--codes", help="Comma-separated ASX codes, e.g. CBA,BHP,WBC")],
-    days: Annotated[int, typer.Option("--days", help="Lookback window in days")] = 30,
+    codes: Annotated[str | None, typer.Option("--codes", help="Comma-separated ASX codes, e.g. CBA,BHP,WBC")] = None,
+    universe: Annotated[
+        Universe | None, typer.Option("--universe", help=f"Bundled company list (S&P/ASX 50 as of {ASX50_AS_OF})")
+    ] = None,
+    days: Annotated[int, typer.Option("--days", min=1, help="Lookback window in days")] = 30,
     out: Annotated[Path, typer.Option("--out", help="Output directory")] = Path("data/raw"),
 ) -> None:
     """Fetch announcements + PDFs for the given codes into ``--out``."""
-    code_list = [c.strip().upper() for c in codes.split(",") if c.strip()]
-    announcements = asyncio.run(fetch_all(code_list, days, out))
-    manifest = _write_manifest(announcements, out)
-    typer.echo(f"Fetched {len(announcements)} announcements → {manifest}")
+    report = asyncio.run(fetch_all(_resolve_codes(codes, universe), days, out))
+    typer.echo(f"Fetched {len(report.announcements)} announcements → {out / 'announcements.jsonl'}")
+    if report.failed_pdfs:
+        typer.echo(f"WARNING: {len(report.failed_pdfs)} PDFs failed: {', '.join(report.failed_pdfs)}", err=True)
+    if report.truncated_codes:
+        typer.echo(
+            f"WARNING: INCOMPLETE listings, announcements may be missing: {', '.join(report.truncated_codes)}",
+            err=True,
+        )
+    if not report.announcements and (report.failed_pdfs or report.truncated_codes):
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

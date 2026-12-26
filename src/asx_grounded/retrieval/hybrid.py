@@ -3,11 +3,15 @@
 BM25 catches exact-match terms (ASX codes, regulatory phrases) the embedding model
 under-weights; vector catches paraphrases. RRF (k=60) is a parameter-free fuser that
 beats weighted-sum in practice and is the default starting point in the literature.
+
+If Qdrant is unavailable, retrieval degrades to BM25-only rather than failing; the
+reason is reported on ``RetrievalResult.degraded_reason``.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -16,21 +20,42 @@ from pathlib import Path
 import structlog
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant_models
+from qdrant_client.http.exceptions import ApiException
 from rank_bm25 import BM25Okapi
 
 from asx_grounded.config import get_settings
 from asx_grounded.ingestion.embed import Embedder
 from asx_grounded.models import Chunk, RetrievedChunk
-from asx_grounded.retrieval.filters import MetadataFilter
+from asx_grounded.retrieval.filters import MetadataFilter, parse_released
+from asx_grounded.retrieval.recency import keep_recent, wants_recent
 
 log = structlog.get_logger()
 
 
 RRF_K = 60
+# "Latest ..." questions look this many times deeper before the cut to k.
+RECENCY_POOL_FACTOR = 4
+_QDRANT_TIMEOUT_SECONDS = 5
+
+_POSSESSIVE_RE = re.compile(r"['’]s\b")
+_THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3})")
+_TOKEN_RE = re.compile(r"[^\W_]+(?:\.\d+)*")
 
 
 def _tokenize(text: str) -> list[str]:
-    return [t for t in text.lower().split() if t]
+    """Lowercased words without punctuation; decimals and "3a.1" stay whole."""
+    text = _POSSESSIVE_RE.sub("", text.lower())
+    return _TOKEN_RE.findall(_THOUSANDS_RE.sub("", text))
+
+
+class _VectorSearchError(Exception):
+    """Qdrant could not answer; embedding errors are deliberately not covered."""
+
+
+@dataclass(slots=True)
+class RetrievalResult:
+    chunks: list[RetrievedChunk]
+    degraded_reason: str | None = None  # set when vector search failed and only BM25 was used
 
 
 @dataclass(slots=True)
@@ -47,11 +72,21 @@ class _Doc:
 
 
 class HybridRetriever:
-    def __init__(self, bm25_corpus_path: Path) -> None:
+    def __init__(
+        self,
+        bm25_corpus_path: Path,
+        *,
+        qdrant: QdrantClient | None = None,
+        embedder: Embedder | None = None,
+    ) -> None:
         settings = get_settings()
         self._settings = settings
-        self._qdrant = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
-        self._embedder = Embedder(settings.embedding_model)
+        self._qdrant = qdrant or QdrantClient(
+            url=settings.qdrant_url,
+            api_key=settings.qdrant_api_key or None,
+            timeout=_QDRANT_TIMEOUT_SECONDS,
+        )
+        self._embedder = embedder or Embedder(settings.embedding_model)
         self._docs: list[_Doc] = []
         self._by_chunk: dict[str, _Doc] = {}
         self._bm25: BM25Okapi | None = None
@@ -65,6 +100,8 @@ class HybridRetriever:
         tokens: list[list[str]] = []
         with corpus_path.open(encoding="utf-8") as fh:
             for line in fh:
+                if not line.strip():
+                    continue
                 rec = json.loads(line)
                 d = _Doc(
                     chunk_id=rec["chunk_id"],
@@ -79,67 +116,65 @@ class HybridRetriever:
                 )
                 self._docs.append(d)
                 self._by_chunk[d.chunk_id] = d
-                tokens.append(_tokenize(d.text))
-        if not tokens:
-            tokens = [["__empty__"]]
+                tokens.append(_tokenize(f"{d.headline}\n{d.text}"))
+        if not any(tokens):  # BM25Okapi divides by the corpus length
+            tokens.append(["__empty__"])
         self._bm25 = BM25Okapi(tokens)
         log.info("bm25.loaded", docs=len(self._docs))
+
+    @property
+    def known_codes(self) -> frozenset[str]:
+        """Every ASX code in the loaded corpus."""
+        return frozenset(d.asx_code for d in self._docs)
 
     def _qdrant_filter(self, mfilter: MetadataFilter | None) -> qdrant_models.Filter | None:
         if mfilter is None:
             return None
-        must: list[qdrant_models.FieldCondition] = []
+        must: list[qdrant_models.Condition] = []
         if mfilter.asx_codes:
             must.append(
                 qdrant_models.FieldCondition(
                     key="asx_code",
-                    match=qdrant_models.MatchAny(any=list(mfilter.asx_codes)),
+                    match=qdrant_models.MatchAny(any=sorted(mfilter.asx_codes)),
                 )
             )
-        if mfilter.released_after:
+        if mfilter.has_dates:
             must.append(
                 qdrant_models.FieldCondition(
                     key="released_at",
-                    range=qdrant_models.Range(gte=mfilter.released_after.isoformat()),
-                )
-            )
-        if mfilter.released_before:
-            must.append(
-                qdrant_models.FieldCondition(
-                    key="released_at",
-                    range=qdrant_models.Range(lte=mfilter.released_before.isoformat()),
+                    range=qdrant_models.DatetimeRange(gte=mfilter.released_after, lt=mfilter.released_before),
                 )
             )
         return qdrant_models.Filter(must=must) if must else None
 
     def _vector_search(self, query: str, k: int, mfilter: MetadataFilter | None) -> list[tuple[str, float]]:
-        vec = self._embedder.encode([query])[0]
-        hits = self._qdrant.search(
-            collection_name=self._settings.qdrant_collection,
-            query_vector=vec,
-            query_filter=self._qdrant_filter(mfilter),
-            limit=k,
-            with_payload=True,
-        )
-        return [(h.payload["chunk_id"], float(h.score)) for h in hits if h.payload]
+        vec = self._embedder.encode_query(query)
+        try:
+            response = self._qdrant.query_points(
+                collection_name=self._settings.qdrant_collection,
+                query=vec,
+                query_filter=self._qdrant_filter(mfilter),
+                limit=k,
+                with_payload=["chunk_id"],
+            )
+        except (ApiException, ValueError, OSError) as exc:  # ValueError: collection missing in local mode
+            raise _VectorSearchError(f"{type(exc).__name__}: {exc}") from exc
+        return [(h.payload["chunk_id"], float(h.score)) for h in response.points if h.payload]
 
     def _bm25_search(self, query: str, k: int, mfilter: MetadataFilter | None) -> list[tuple[str, float]]:
         if self._bm25 is None or not self._docs:
             return []
-        scores = self._bm25.get_scores(_tokenize(query))
-        ranked = sorted(
-            ((self._docs[i].chunk_id, float(scores[i]), self._docs[i]) for i in range(len(self._docs))),
-            key=lambda t: t[1],
-            reverse=True,
-        )
-        out: list[tuple[str, float]] = []
-        for chunk_id, score, doc in ranked:
-            if mfilter is not None and not mfilter.allows(doc.asx_code, doc.released_at):
-                continue
-            out.append((chunk_id, score))
-            if len(out) >= k:
-                break
-        return out
+        terms = set(_tokenize(query))
+        scores = self._bm25.get_scores(list(terms))
+        # Require a shared term rather than score > 0: BM25Okapi's IDF is zero or
+        # negative for common terms in small corpora, so a real match can score 0.
+        matches = [
+            (doc.chunk_id, float(scores[i]))
+            for i, doc in enumerate(self._docs)
+            if not terms.isdisjoint(self._bm25.doc_freqs[i])
+            and (mfilter is None or mfilter.allows(doc.asx_code, doc.released_at))
+        ]
+        return sorted(matches, key=lambda t: t[1], reverse=True)[:k]
 
     @staticmethod
     def _rrf(rankings: Iterable[list[tuple[str, float]]]) -> list[tuple[str, float]]:
@@ -155,15 +190,34 @@ class HybridRetriever:
         k: int | None = None,
         mfilter: MetadataFilter | None = None,
     ) -> list[RetrievedChunk]:
+        return self.search(query, k, mfilter).chunks
+
+    def search(
+        self,
+        query: str,
+        k: int | None = None,
+        mfilter: MetadataFilter | None = None,
+    ) -> RetrievalResult:
+        """Like :meth:`retrieve`, but also reports whether vector search was lost."""
         k = k or self._settings.retrieval_top_k
-        vec_hits = self._vector_search(query, k, mfilter)
-        bm25_hits = self._bm25_search(query, k, mfilter)
-        fused = self._rrf([vec_hits, bm25_hits])[:k]
+        recent = wants_recent(query)
+        depth = k * RECENCY_POOL_FACTOR if recent else k
+        degraded_reason: str | None = None
+        vec_hits: list[tuple[str, float]] = []
+        try:
+            vec_hits = self._vector_search(query, depth, mfilter)
+        except _VectorSearchError as exc:
+            degraded_reason = str(exc)
+            log.error("retrieve.degraded_to_bm25_only", error=degraded_reason)
+        bm25_hits = self._bm25_search(query, depth, mfilter)
+        fused = self._rrf([vec_hits, bm25_hits])[:depth]
 
         out: list[RetrievedChunk] = []
+        missing: list[str] = []
         for chunk_id, score in fused:
             doc = self._by_chunk.get(chunk_id)
             if doc is None:
+                missing.append(chunk_id)
                 continue
             out.append(
                 RetrievedChunk(
@@ -174,11 +228,15 @@ class HybridRetriever:
                         chunk_idx=doc.chunk_idx,
                         page_num=doc.page_num,
                         text=doc.text,
+                        headline=doc.headline,
+                        released_at=parse_released(doc.released_at),
                     ),
                     score=score,
                 )
             )
-        return out
+        if missing:
+            log.warning("retrieve.not_in_bm25_corpus", count=len(missing), sample=missing[:3])
+        return RetrievalResult(keep_recent(out, k) if recent else out[:k], degraded_reason)
 
     def page_url(self, chunk_id: str) -> str:
         doc = self._by_chunk.get(chunk_id)

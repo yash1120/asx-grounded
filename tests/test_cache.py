@@ -3,8 +3,11 @@ from __future__ import annotations
 import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
-from asx_grounded.cache import QueryCache, normalise_question
+import pytest
+
+from asx_grounded.cache import QueryCache, cache_version, normalise_question
 from asx_grounded.models import Citation, QueryResponse
 
 
@@ -140,3 +143,67 @@ def test_default_db_path_parent_is_created(tmp_path: Path) -> None:
     nested = tmp_path / "data" / "processed" / "query_cache.sqlite"
     QueryCache(db_path=nested)
     assert nested.parent.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ("Did revenue grow 1.5%?", "Did revenue grow 15%?"),
+        ("Was the change -5%?", "Was the change 5%?"),
+        ("Was the result (5)?", "Was the result 5?"),
+        ("Is the dividend .5 cents?", "Is the dividend 5 cents?"),
+        ("Is it 1,5 or more?", "Is it 15 or more?"),
+        ("Is it $5?", "Is it 5?"),
+    ],
+)
+def test_meaningful_punctuation_does_not_collide(a: str, b: str) -> None:
+    assert normalise_question(a) != normalise_question(b)
+
+
+def test_cache_version_covers_every_part_without_ambiguity() -> None:
+    assert cache_version("v1", 8, True) == cache_version("v1", 8, True)
+    assert cache_version("v1", 8, True) != cache_version("v1", 8, False)
+    assert cache_version("ab", "c") != cache_version("a", "bc")
+
+
+def test_connections_are_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[sqlite3.Connection] = []
+    connect = sqlite3.connect
+
+    def spy(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        opened.append(connect(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr("asx_grounded.cache.sqlite3.connect", spy)
+    cache = _cache(tmp_path)
+    cache.set("q one", "v1", _make_response())
+    cache.get("q one", "v1")
+
+    assert len(opened) == 3
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+
+
+def test_set_purges_expired_rows_of_other_versions(tmp_path: Path) -> None:
+    cache = _cache(tmp_path, ttl_seconds=60)
+    cache.set("old question", "yesterday", _make_response())
+    with sqlite3.connect(cache.db_path) as conn:
+        conn.execute("UPDATE query_cache SET created_at = ?", (time.time() - 3600,))
+    cache.set("new question", "today", _make_response())
+    with sqlite3.connect(cache.db_path) as conn:
+        assert conn.execute("SELECT question FROM query_cache").fetchall() == [("new question",)]
+
+
+def test_storage_errors_behave_as_a_miss(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("not a directory")
+    cache = QueryCache(db_path=blocker / "cache.sqlite")
+    cache.set("a question", "v1", _make_response())
+    assert cache.get("a question", "v1") is None
+
+    corrupt = tmp_path / "corrupt.sqlite"
+    corrupt.write_bytes(b"this is not a database" * 100)
+    cache = QueryCache(db_path=corrupt)
+    cache.set("a question", "v1", _make_response())
+    assert cache.get("a question", "v1") is None

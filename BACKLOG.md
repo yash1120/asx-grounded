@@ -4,7 +4,6 @@ Ideas that explicitly do NOT belong in v1. Each was named, considered, and defer
 
 ## Stretch — post-launch v2 candidates
 
-- OCR pass for image-only PDFs (Tesseract or a small VLM)
 - Streaming responses end-to-end (Claude streams → SSE → UI typewriter)
 - Multi-hop reasoning across announcements with a planner
 - Numerical-claim isolation eval (one figure per claim)

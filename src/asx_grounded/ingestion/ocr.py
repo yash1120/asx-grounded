@@ -1,10 +1,10 @@
 """OCR fallback for image-only ASX announcement PDFs.
 
 Some ASX announcements are scanned images with no embedded text layer, so
-``parse_pdf`` flags them ``image_only=True`` and ``embed.py`` skips them,
-silently dropping that content from the corpus. This module renders each page
-to a bitmap and runs OCR over it, producing the *same* ``ParsedPage`` /
+``parse_pdf`` returns no text for those pages. This module renders pages to
+bitmaps and runs OCR over them, producing the *same* ``ParsedPage`` /
 ``ParsedPdf`` shape so the output drops straight into the existing chunker.
+``embed.py`` calls :func:`fill_scanned_pages`, which OCRs only what needs it.
 
 Design notes:
   * Rendering uses **pypdfium2** (PDFium bindings) rather than ``pdf2image`` so
@@ -18,24 +18,13 @@ Design notes:
     return an empty ``image_only=True`` ``ParsedPdf`` — never raising, so a bad
     scan can never crash the ingestion loop.
 
-# DEPENDENCY: add to pyproject.toml [project].dependencies:
-#   "pypdfium2>=4.30"   (pure-wheel PDF page rendering, no Poppler needed)
-#   "pytesseract>=0.3.13"   (thin wrapper around the Tesseract OCR engine)
-# Plus the system Tesseract binary must be on PATH (e.g. `choco install
-# tesseract` on Windows / `apt-get install tesseract-ocr` on Linux). If it is
-# absent, ocr_pdf degrades to a no-op rather than failing.
-
-# WIRE-IN: in embed.py, replace the two `if parsed.image_only: continue` guards
-# (in embed_all and write_bm25_corpus) with an OCR retry, e.g.:
-#   from asx_grounded.ingestion.ocr import ocr_pdf
-#   if parsed.image_only:
-#       parsed = ocr_pdf(pdf_path, ann_id=ann_id)
-#       if parsed.image_only:
-#           continue
+The Tesseract binary must be on PATH (``brew install tesseract`` /
+``apt-get install tesseract-ocr``) for OCR to do anything.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 
 import structlog
@@ -49,8 +38,33 @@ log = structlog.get_logger()
 _RENDER_SCALE = 300 / 72
 
 
-def ocr_pdf(pdf_path: Path, ann_id: str) -> ParsedPdf:
-    """Render each page of ``pdf_path`` to an image and OCR it.
+def fill_scanned_pages(parsed: ParsedPdf, pdf_path: Path) -> ParsedPdf:
+    """Return ``parsed`` with OCR text filled in for pages that have no text layer.
+
+    An image-only document has every page OCR'd; otherwise only pages flagged ``needs_ocr`` are.
+    Pages that already have text are never touched, and OCR failure leaves ``parsed`` as it was.
+    """
+    targets = [p.page_num for p in parsed.pages if p.needs_ocr or parsed.image_only]
+    if not targets:
+        return parsed
+    recovered = {p.page_num: p.text for p in ocr_pdf(pdf_path, parsed.ann_id, page_nums=targets).pages if p.text}
+    if not recovered:
+        log.warning("ocr.pages_without_text", ann_id=parsed.ann_id, pages=targets)
+        return parsed
+    pages = [
+        ParsedPage(page_num=p.page_num, text=recovered[p.page_num]) if p.page_num in recovered else p
+        for p in parsed.pages
+    ]
+    return ParsedPdf(
+        ann_id=parsed.ann_id,
+        pages=pages,
+        total_chars=sum(len(p.text) for p in pages),
+        image_only=False,
+    )
+
+
+def ocr_pdf(pdf_path: Path, ann_id: str, page_nums: Collection[int] | None = None) -> ParsedPdf:
+    """Render pages of ``pdf_path`` to images and OCR them (all pages unless ``page_nums`` is given).
 
     Returns a ``ParsedPdf`` with ``image_only=False`` when OCR yields any text.
     On a missing/broken OCR engine (or any other failure) logs a warning and
@@ -72,6 +86,8 @@ def ocr_pdf(pdf_path: Path, ann_id: str) -> ParsedPdf:
         document = pdfium.PdfDocument(str(pdf_path))
         try:
             for i, page in enumerate(document, start=1):
+                if page_nums is not None and i not in page_nums:
+                    continue
                 bitmap = page.render(scale=_RENDER_SCALE)
                 image = bitmap.to_pil()
                 raw = pytesseract.image_to_string(image) or ""

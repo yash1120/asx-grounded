@@ -28,7 +28,7 @@ Short-form ADRs. Each captures a decision, alternatives considered, and the trad
 
 **Alternatives.** Vector-only (cheaper, lower recall on regulatory queries); weighted sum (parameter to tune, more brittle); ColBERT (operationally heavier).
 
-**Trade-offs.** ~150 ms extra latency per query for the reranker. Acceptable given the recall+precision lift; measured in `docs/eval-methodology.md`.
+**Trade-offs.** The reranker dominates retrieval latency: about 2-5 s per query on an Apple-silicon Mac, and roughly 0.2 s per candidate on two of its CPU cores (so ~10 s for 50). A smaller reranker or fewer candidates may be needed on Fly. The recall and precision lift has not been measured yet.
 
 ---
 
@@ -66,7 +66,7 @@ Short-form ADRs. Each captures a decision, alternatives considered, and the trad
 
 **Context.** Citations need two things checked: (a) the cited id exists in the retrieved set, and (b) the cited text actually supports the claim. The first is cheap and deterministic; the second costs an LLM call per claim.
 
-**Decision.** Always run the regex extractor + retrieved-set membership check. Run the per-claim LLM entailment check on `verify_with_llm=True` only — used by the eval, not by every user query.
+**Decision.** Always run the regex extractor + retrieved-set membership check. Run the per-claim LLM entailment check on `verify_with_llm=True` only — opt-in per request. The eval does not use it: the Opus judge checks support itself, on the same path users get. An answer with no valid citation is retried once, then downgraded to a refusal.
 
 **Alternatives.** Always-on LLM verification (cost); never verify (defeats the purpose).
 
