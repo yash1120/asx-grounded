@@ -165,7 +165,6 @@ class AsxClient:
 
         entity_id, company_name = entity
         items: dict[str, dict[str, Any]] = {}  # keyed to drop repeats if new items shift the pages
-        seen = 0
         reason = "page_cap_reached"
         for page in range(MAX_PAGES):
             try:
@@ -183,15 +182,16 @@ class AsxClient:
                 reason = f"page {page} failed: {exc}"
                 break
             batch = data["items"]
-            seen += len(batch)
+            before = len(items)
             for item in batch:
                 items.setdefault(str(item.get("documentKey")), item)
             total = data.get("count")
-            if not batch or (isinstance(total, int) and seen >= total):
-                if isinstance(total, int) and seen < total:
-                    reason = f"listing ended at {seen} of {total} items"
-                    break
+            # Count unique keys, not rows: overlapping pages repeat rows and would end the loop early.
+            if len(items) >= total if isinstance(total, int) else not batch:
                 return Listing(company_name, list(items.values()))
+            if len(items) == before:
+                reason = f"page {page} added nothing new at {before} of {total} items"
+                break
         log.warning("asx.listing.truncated", code=code, fetched=len(items), reason=reason)
         return Listing(company_name, list(items.values()), truncated=True)
 

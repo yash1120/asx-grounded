@@ -28,10 +28,10 @@ RUN pip install -r /tmp/torch.txt --index-url https://download.pytorch.org/whl/c
  && pip install --no-deps -r /tmp/app.txt
 
 # Bake in the model weights so a cold start does not download about 4 GB. Changing
-# EMBEDDING_MODEL means changing it here too: the runtime below is offline.
+# EMBEDDING_MODEL or RERANKER_MODEL means changing it here too: the runtime below is offline.
 RUN python -c "from sentence_transformers import CrossEncoder, SentenceTransformer; \
 SentenceTransformer('BAAI/bge-large-en-v1.5'); \
-CrossEncoder('BAAI/bge-reranker-large', max_length=512)"
+CrossEncoder('BAAI/bge-reranker-base', max_length=512)"
 ENV HF_HUB_OFFLINE=1
 
 COPY pyproject.toml README.md ./

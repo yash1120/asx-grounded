@@ -42,7 +42,9 @@ _WS_RE = re.compile(r"\s+")
 def normalise_question(question: str) -> str:
     """Lowercase, drop prose punctuation, and collapse whitespace.
 
-    Used so trivial variants of the same question share a cache key. Errs towards
+    Used so trivial variants of the same question share a cache key. Where case does
+    matter (tickers, some company names), the caller's version must tell them apart.
+    Errs towards
     keeping characters: a needless miss costs one call, a collision serves the
     wrong answer.
     """

@@ -122,3 +122,9 @@ def test_recency_slots_are_shared_between_companies() -> None:
         (_dated("W1:0", "WBC", 5), 0.4),
     ]
     assert _rerank_dated("Compare the latest dividends of CBA and WBC", scored, 4) == ["OLD:0", "OLD:1", "C2:0", "W1:0"]
+
+
+def test_model_comes_from_settings_unless_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_settings(), "reranker_model", "some/reranker")
+    assert CrossEncoderReranker()._model_name == "some/reranker"
+    assert CrossEncoderReranker("other/reranker")._model_name == "other/reranker"

@@ -8,7 +8,8 @@ Two guarantees live here rather than in either caller:
 * Claims without a valid citation never pass silently. Generation is retried once
   and the better attempt kept. From that one, sentences whose citations were all
   fabricated are removed and other uncited sentences are listed in
-  ``uncited_claims``. If nothing cited is left, the response is a refusal.
+  ``uncited_claims``. With ``verify_with_llm``, claims their sources don't support
+  are removed too. If nothing cited is left, the response is a refusal.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ log = structlog.get_logger()
 
 EMPTY_RETRIEVAL_ANSWER = "REFUSE: No relevant ASX announcements found in the indexed corpus."
 UNGROUNDED_REASON = "The generated answer could not be backed by a valid citation from the retrieved announcements."
+UNSUPPORTED_REASON = "The cited announcements did not support the generated answer."
 
 
 @dataclass(slots=True)
@@ -120,10 +122,16 @@ def _answer(
     # Checked again after the removal, so citations and claims describe the text
     # that is served. The LLM check runs only here, never on a discarded attempt.
     final = verify_citations(_remove_sentences(best.verified.answer_text, removed), top, verify_with_llm)
+    unsupported: list[str] = []
+    while final.unsupported_claims:  # normally once: only a sentence changed by the removal is checked anew
+        unsupported += final.unsupported_claims
+        kept = _remove_sentences(final.answer_text, final.unsupported_claims)
+        final = verify_citations(kept, top, verify_with_llm, final.verdicts)
     answer, refused, reason = final.answer_text, gen.refused, gen.refusal_reason
     downgraded = final.ungrounded and not refused
     if downgraded:
-        answer, refused, reason = f"REFUSE: {UNGROUNDED_REASON}", True, UNGROUNDED_REASON
+        refused, reason = True, UNSUPPORTED_REASON if unsupported else UNGROUNDED_REASON
+        answer = f"REFUSE: {reason}"
 
     input_tokens = sum(a.gen.input_tokens for a in attempts)
     output_tokens = sum(a.gen.output_tokens for a in attempts)
@@ -131,7 +139,7 @@ def _answer(
         "fabricated_citations": best.verified.fabricated_ids,
         "discarded_fabricated_citations": [i for a in attempts if a is not best for i in a.verified.fabricated_ids],
         "removed_sentences": removed,
-        "unsupported_claims": final.unsupported_claims,
+        "unsupported_claims": unsupported,  # removed from the answer
         "partially_supported_claims": final.partially_supported_claims,
         "unchecked_claims": final.unchecked_claims,
         "uncited_sentences": final.uncited_sentences,
@@ -188,6 +196,8 @@ def _remove_sentences(text: str, sentences: list[str]) -> str:
         text, found = re.subn(rf"^[ \t]*{exact}[ \t]*|(?<=[.!?\]])[ \t]+{exact}", "", text, count=1, flags=re.MULTILINE)
         if not found:
             text = text.replace(sentence, "", 1)
+    if sentences:
+        text = re.sub(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]*(?:\n|\Z)", "", text, flags=re.MULTILINE)  # emptied list items
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 

@@ -6,13 +6,17 @@ const { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } = require("next/const
  * visitor share one address and one allowance. The API must list this site's origin
  * in ALLOWED_ORIGINS.
  *
- * Production is a static export: there is no Next.js server, which also takes the
- * open server-side advisories against Next 14 out of play.
+ * Production is a static export: there is no Next.js server.
  *
  * @returns {import('next').NextConfig}
  */
 module.exports = (phase) => {
-  const base = { images: { unoptimized: true } };
+  const base = {
+    images: { unoptimized: true },
+    // Both stop `next dev` from writing an AGENTS.md file into web/.
+    agentRules: false,
+    experimental: { agentUpgrade: false },
+  };
 
   if (phase === PHASE_DEVELOPMENT_SERVER) {
     // Without NEXT_PUBLIC_API_BASE, `next dev` forwards /api/* to a local API.

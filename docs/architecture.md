@@ -97,14 +97,16 @@ eval (offline): same path, scored by Claude Opus 4.7 → scoreboard.json
 | Failure mode | Defence |
 |---|---|
 | ASX API returns 5xx / changes shape | tenacity retry; per-code failures don't poison the run |
-| PDF is scanned (image-only) | OCR'd per page with Tesseract; skipped with a warning if Tesseract is missing |
+| PDF is scanned (image-only) | OCR'd per page with Tesseract |
+| PDF is corrupt, or OCR fails | chunks already indexed for the unread pages are kept in both indexes; the run finishes and lists the announcement in a `WARNING` |
+| Rebuild from the wrong or a partial data folder | refused if it would delete more than 20% of the index; `--allow-shrink` overrides |
 | ASX listing is incomplete | falls back to the latest-5 endpoint and prints an `INCOMPLETE` warning |
 | Qdrant is unreachable | BM25-only retrieval, logged and exposed as `vector_search_failed` |
 | Model fabricates a citation | regex extractor drops any chunk_id not in the retrieved set |
 | Answer has no valid citation | one retry, then downgraded to a refusal |
 | Only part of a question is supported | supported part is answered, ending with a `NOT FOUND: ...` line |
 | Model answers from training data | system prompt forbids it; refusal is graded by the eval |
-| Relevance cutoff refuses good questions | `MIN_RELEVANCE_SCORE=0.01` only drops unrelated text. On a 12-question CBA check, broad valid questions scored as low as 0.07 and unanswerable ones up to 0.19, so no cutoff separates them |
+| Relevance cutoff refuses good questions | `MIN_RELEVANCE_SCORE=0.002` only drops unrelated text. In a small CBA check, off-topic questions peaked at 0.0007 and valid ones at 0.008 or more. Questions about CBA that filings can't answer score as high as valid ones, so the model has to refuse those. The value is specific to `bge-reranker-base` |
 | Empty retrieval | API short-circuits with a refusal — no LLM call |
 | Retrieval too narrow due to bad filter | filter extraction returns a permissive default when ambiguous |
 | Cost runaway | reranker + rerank-top-k cap reduce input tokens; query cache; per-IP rate limit; daily generation budget |

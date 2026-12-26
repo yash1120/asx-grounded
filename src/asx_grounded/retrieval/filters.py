@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
@@ -61,7 +61,7 @@ class MetadataFilter:
     released_after: datetime | None = None  # inclusive
     released_before: datetime | None = None  # exclusive
     unknown_companies: bool = False  # the LLM saw a company it couldn't give a ticker for
-    llm_failed: bool = False  # the LLM fallback was needed but errored, so the filter may be too broad
+    llm_failed: bool = False  # the LLM fallback was needed but errored or was unusable, so the filter may be too broad
 
     @property
     def has_dates(self) -> bool:
@@ -317,11 +317,24 @@ _NAMED_PERIOD_RE = re.compile(
     r"\b(?P<the>the\s+)?(?P<rel>this|last|past)\s+(?P<unit>week|fortnight|month|quarter|year)\b(?P<poss>['’]s)?",
     re.IGNORECASE,
 )
-# "up on last year", "profit for the past 12 months": a baseline or period, not a release window.
-_NOT_WINDOW_PREFIX_RE = re.compile(
-    r"\b(?:than|with|versus|vs\.?|compared to|over|on|for|of)\s+(?:the\s+)?$", re.IGNORECASE
+_DAY_WORD_RE = re.compile(r"\b(?P<rel>today|yesterday)\b(?P<poss>['’]s)?", re.IGNORECASE)
+
+# Relative dates need no preposition ("announce yesterday"), so any plain object may
+# come between ("announce a dividend last week"), but not one that starts a new phrase
+# ("announce changes to ...", "disclose that ...").
+_PLAIN_OBJECT = (
+    r"(?:\s+(?!(?:about|on|of|for|that|to|with|in|by|from|at|regarding|under|and|over|up|down|when|where|which|who"
+    r"|while|as|if|than|since|before|after|because)\b)[\w&'’()$%-]+(?:\.\w+)*){0,8}?"
 )
-_DAY_WORD_RE = re.compile(r"\b(today|yesterday)\b", re.IGNORECASE)
+_RELATIVE_WHEN = rf"(?:\s+(?:{_WHEN}|over)(?:\s+the)?)?"
+_RELATIVE_TIED_RE = re.compile(
+    rf"\b(?P<word>{_RELEASE_WORD}){_PLAIN_OBJECT}{_ISSUER}{_RELATIVE_WHEN}\s*$", re.IGNORECASE
+)
+_RELATIVE_LEADING_RE = re.compile(rf"\s*(?:(?:{_WHEN}|over)(?:\s+the)?)?\s*$", re.IGNORECASE)
+_PART_OF_DAY_RE = re.compile(r"\s+(?:morning|afternoon|evening)\b", re.IGNORECASE)
+_RELATIVE_SINCE_RE = re.compile(r"\b(?:since|starting)\s+(?:the\s+)?$", re.IGNORECASE)
+# "up on last year", "growth over last year": a baseline, not a release window.
+_BASELINE_RE = re.compile(r"\b(?:on|over)\s+$", re.IGNORECASE)
 
 _VAGUE_DATE_RE = re.compile(
     rf"\b(?:in|during|since|before|after|until|from|throughout)\s+(?:calendar\s+|early\s+|mid\s+|late\s+)?{_YEAR}\b"
@@ -486,55 +499,84 @@ def _explicit_dates(query: str, today: date) -> _Span:
     return max(lows, default=None), min(highs, default=None)
 
 
-def _relative_dates(query: str, today: date) -> _Span:
-    release = _RELEASE_RE.search(query)
-
-    def is_window(m: re.Match[str]) -> bool:
-        before = query[: m.start()]
-        follows_release = release is not None and (release.start() < m.start() or not before.strip())
-        return follows_release and not _NOT_WINDOW_PREFIX_RE.search(before)
-
+def _relative_mentions(query: str, today: date) -> Iterator[tuple[re.Match[str], _Span]]:
     tomorrow = today + timedelta(days=1)
-    if (m := _ROLLING_RE.search(query)) and is_window(m):
+    for m in _ROLLING_RE.finditer(query):
         raw = m.group(1).lower()
         count = _COUNTS.get(raw) or int(raw)
         unit = m.group(2).lower()
         if unit in ("day", "week"):
-            return today - timedelta(days=count * (7 if unit == "week" else 1)), tomorrow
-        return _add_months(today, -count * (12 if unit == "year" else 1)), tomorrow
-    if (m := _DAY_WORD_RE.search(query)) and is_window(m):
-        return (today, tomorrow) if m.group(1).lower() == "today" else (today - timedelta(days=1), today)
+            yield m, (today - timedelta(days=count * (7 if unit == "week" else 1)), tomorrow)
+        else:
+            yield m, (_add_months(today, -count * (12 if unit == "year" else 1)), tomorrow)
+    for m in _DAY_WORD_RE.finditer(query):
+        yield m, (today, tomorrow) if m["rel"].lower() == "today" else (today - timedelta(days=1), today)
     for m in _NAMED_PERIOD_RE.finditer(query):
-        unit, rel = m["unit"].lower(), m["rel"].lower()
-        if not is_window(m) or (unit in ("quarter", "year") and m["poss"]):  # "last year's profit"
+        yield m, _named_period(m, today)
+
+
+def _named_period(m: re.Match[str], today: date) -> _Span:
+    unit, rel = m["unit"].lower(), m["rel"].lower()
+    quarter_start = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
+    if unit == "quarter":
+        # "the last quarter" may mean the previous quarter or the past three
+        # months; starting at the previous quarter covers both.
+        return (quarter_start if rel == "this" else _add_months(quarter_start, -3)), None
+    starts = {
+        "week": today - timedelta(days=today.weekday()),
+        "month": today.replace(day=1),
+        "year": date(today.year, 1, 1),
+    }
+    if rel == "this":
+        return (starts.get(unit) or today - timedelta(days=14)), None
+    if m["the"] or rel == "past" or unit == "fortnight":
+        rolling = {
+            "week": today - timedelta(days=7),
+            "fortnight": today - timedelta(days=14),
+            "month": _add_months(today, -1),
+            "year": _add_months(today, -12),
+        }
+        return rolling[unit], today + timedelta(days=1)
+    previous = {
+        "week": starts["week"] - timedelta(days=7),
+        "month": _add_months(starts["month"], -1),
+        "year": _add_months(starts["year"], -12),
+    }
+    return previous[unit], starts[unit]
+
+
+def _is_release_window(query: str, m: re.Match[str]) -> bool:
+    """Like :func:`_is_release_date`, for "yesterday", "last week" and similar."""
+    before, after = query[: m.start()], query[m.end() :]
+    if _DATED_RELEASE_RE.match(after):  # "yesterday's announcements"
+        return True
+    if m.groupdict().get("poss"):  # "yesterday's AGM", "last year's profit"
+        return False
+    if part := _PART_OF_DAY_RE.match(after):
+        after = after[part.end() :]
+    if not _CLAUSE_END_RE.match(after) or (_BASELINE_RE.search(before) and not m.group(0).lower().startswith("the")):
+        return False
+    if _RELATIVE_LEADING_RE.match(before) and _RELEASE_AFTER_RE.match(after):  # "Last week, what did CBA announce?"
+        return True
+    if tied := _RELATIVE_TIED_RE.search(before):
+        return not (tied["word"].lower().endswith("ed") and _TOPIC_RE.search(before[: tied.start()]))
+    return _TIED_NOUN_BEFORE_RE.search(before) is not None
+
+
+def _relative_dates(query: str, today: date) -> _Span:
+    for m, (start, end) in _relative_mentions(query, today):
+        if not _is_release_window(query, m):
             continue
-        quarter_start = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
-        starts = {
-            "week": today - timedelta(days=today.weekday()),
-            "month": today.replace(day=1),
-            "quarter": quarter_start,
-            "year": date(today.year, 1, 1),
-        }
-        if unit == "quarter":
-            # "the last quarter" may mean the previous quarter or the past three
-            # months; starting at the previous quarter covers both.
-            return (quarter_start if rel == "this" else _add_months(quarter_start, -3)), None
-        if rel == "this":
-            return (starts.get(unit) or today - timedelta(days=14)), None
-        if m["the"] or rel == "past" or unit == "fortnight":
-            rolling = {
-                "week": today - timedelta(days=7),
-                "fortnight": today - timedelta(days=14),
-                "month": _add_months(today, -1),
-                "year": _add_months(today, -12),
-            }
-            return rolling[unit], tomorrow
-        previous = {
-            "week": starts["week"] - timedelta(days=7),
-            "month": _add_months(starts["month"], -1),
-            "year": _add_months(starts["year"], -12),
-        }
-        return previous[unit], starts[unit]
+        before = query[: m.start()]
+        if _RELATIVE_SINCE_RE.search(before):
+            return start, None
+        if _AFTER_RE.search(before):
+            return end or start, None
+        if _BEFORE_RE.search(before):
+            return None, start
+        if _UNTIL_RE.search(before):
+            return None, end
+        return start, end
     return None, None
 
 
@@ -571,23 +613,58 @@ _NOT_A_NAME_RE = re.compile(
 _REST_OF_NAME_RE = re.compile(r"(?:\s+[A-Z][\w&]*)*")
 
 
-def _has_unrecognised_name(query: str, codes: Collection[str]) -> bool:
-    """Whether a capitalised name is left once companies we know, and dates, are removed."""
-    rest = _DATE_RE.sub(" ", query)
+_KNOWN = "\0"  # stands in for a company we recognised
+_LIST_JOIN = r"(?:\s*(?:,\s*(?:and\s+|or\s+)?|/|&)\s*|\s+(?:and|or|plus|as well as|along with)\s+)"
+_NAME = r"[A-Z][\w&-]+(?:\s+(?:of\s+)?[A-Z][\w&-]+)*"
+_LISTED_WITH_KNOWN_RE = re.compile(
+    rf"\0(?:['’]s)?{_LIST_JOIN}(?:the\s+)?(?P<after>{_NAME})"
+    rf"|(?P<before>{_NAME})(?:['’]s)?(?:\s*\([^()]*\))?{_LIST_JOIN}(?:the\s+)?(?=\0)"
+)
+_OPENING_WORD_RE = re.compile(r"(?:In|On|At|For|From|Since|During|After|Before|However|Also|Please|Hi|Hello|Say)")
+
+
+def _mask_known(query: str, codes: Collection[str]) -> str:
+    """Drop dates and replace each company we know, by name or code, with a marker."""
+    rest = _BIG_FOUR_RE.sub(_KNOWN, _DATE_RE.sub(" ", query.replace(_KNOWN, "")))
+    rest = re.sub(rf"{_KNOWN}\s+banks\b", _KNOWN, rest)
+    for code in codes:
+        ticker = rf"(?:\bASX\s*:\s*)?\b{re.escape(code)}\b(?:\.(?:AX|ASX)\b)?"
+        rest = re.sub(ticker + _REST_OF_NAME_RE.pattern, _KNOWN, rest)
     for pattern in (_NAME_RE, _CASED_NAME_RE, _LOWERCASE_CODE_RE):
         while m := pattern.search(rest):
             tail = _REST_OF_NAME_RE.match(rest, m.end())  # "Woodside" + " Energy"
-            rest = f"{rest[: m.start()]} - {rest[tail.end() if tail else m.end() :]}"
+            rest = f"{rest[: m.start()]}{_KNOWN}{rest[tail.end() if tail else m.end() :]}"
+    return re.sub(rf"{_KNOWN}\s*\(\s*{_KNOWN}\s*\)", _KNOWN, rest)  # "Commonwealth Bank (CBA)"
+
+
+def _listed_with_unrecognised_name(query: str, codes: Collection[str]) -> bool:
+    """ "CBA and Bendigo Bank": a list pairing a company we know with a name we don't."""
+    rest = _mask_known(query, codes)
+    for m in _LISTED_WITH_KNOWN_RE.finditer(rest):
+        name = m["after"] or m["before"]
+        if m["before"] and not rest[: m.start()].strip() and _OPENING_WORD_RE.fullmatch(name):
+            continue  # "In March, CBA ..."
+        if " of " in name or any(not _NOT_A_NAME_RE.fullmatch(word) for word in name.split()):
+            return True
+    return False
+
+
+def _has_unrecognised_name(query: str, codes: Collection[str]) -> bool:
+    """Whether a capitalised name is left once companies we know, and dates, are removed."""
+    rest = _mask_known(query, codes)
     starts = {m.end() for m in re.finditer(r"^\W*|[.?!:]\s+", rest)}
     return any(
-        m.start() not in starts and m.group(0) not in codes and not _NOT_A_NAME_RE.fullmatch(m.group(0))
-        for m in _CAPITALISED_RE.finditer(rest)
+        m.start() not in starts and not _NOT_A_NAME_RE.fullmatch(m.group(0)) for m in _CAPITALISED_RE.finditer(rest)
     )
 
 
 def _may_hide_company(query: str, f: MetadataFilter) -> bool:
-    """A comparison naming a company we don't know: filtering on the others would hide it."""
-    if not f.asx_codes or not _COMPARE_RE.search(query):
+    """A question also naming a company we don't know: filtering on the others would hide it."""
+    if not f.asx_codes:
+        return False
+    if _listed_with_unrecognised_name(query, f.asx_codes):
+        return True
+    if not _COMPARE_RE.search(query):
         return False
     one_sided = len(f.asx_codes) == 1 and _EXPLICIT_COMPARE_RE.search(query) is not None  # "compare CBA and zip"
     return one_sided or _has_unrecognised_name(query, f.asx_codes)
@@ -626,30 +703,38 @@ def _llm_filter(query: str, now: datetime | None = None) -> MetadataFilter:
             system=_LLM_SYSTEM,
             messages=[{"role": "user", "content": f"Today's date: {today.isoformat()}\nQuestion: {query}"}],
         )
-        found = re.search(r"\{.*\}", message_text(resp), re.DOTALL)
-        data: dict[str, Any] = json.loads(found.group(0)) if found else {}
-    except (anthropic.AnthropicError, json.JSONDecodeError) as exc:
+        return _read_llm_reply(message_text(resp))
+    except (anthropic.AnthropicError, ValueError) as exc:  # JSONDecodeError is a ValueError
         log.warning("filter.llm_failed", error=str(exc))
         return MetadataFilter(llm_failed=True)
 
-    f = MetadataFilter()
-    codes = data.get("asx_codes")
-    if isinstance(codes, list):
-        f.asx_codes = {c.upper() for c in codes if isinstance(c, str) and _is_code_shaped(c.upper())}
+
+def _read_llm_reply(reply: str) -> MetadataFilter:
+    """Raises ValueError unless the reply is usable; an empty object is a valid "nothing to add"."""
+    found = re.search(r"\{.*\}", reply, re.DOTALL)
+    if found is None:
+        raise ValueError("no JSON object in the reply")
+    data: dict[str, Any] = json.loads(found.group(0))
+    codes, unknown = data.get("asx_codes") or [], data.get("unknown_companies") or []
+    if not isinstance(codes, list) or not isinstance(unknown, list) or not all(isinstance(c, str) for c in codes):
+        raise ValueError("companies are not lists")
+    f = MetadataFilter(asx_codes={c.upper() for c in codes if _is_code_shaped(c.upper())})
+    # A ticker we can't use still names a company the filter would hide.
+    f.unknown_companies = bool(unknown) or any(not _is_code_shaped(c.upper()) for c in codes)
     f.released_after = _sydney_midnight(_llm_date(data.get("released_from")))
     if last := _llm_date(data.get("released_to")):
         f.released_before = _sydney_midnight(last + timedelta(days=1))
     if f.released_after and f.released_before and f.released_after >= f.released_before:
-        f.released_after = f.released_before = None
-    f.unknown_companies = bool(data.get("unknown_companies"))
+        raise ValueError("released_from is after released_to")
     return f
 
 
 def _llm_date(value: object) -> date | None:
-    try:
-        return date.fromisoformat(value) if isinstance(value, str) else None
-    except ValueError:
+    if value is None or value == "":
         return None
+    if not isinstance(value, str):
+        raise ValueError(f"not a date: {value!r}")
+    return date.fromisoformat(value)
 
 
 def extract_filter(
@@ -667,7 +752,9 @@ def extract_filter(
         llm_f = _llm_filter(query, now)
         f.llm_failed = llm_f.llm_failed
         if _may_hide_company(query, f) and (llm_f.unknown_companies or not llm_f.asx_codes):
-            f.asx_codes = set()  # can't name every company, so search them all
+            # Can't name every company, so search them all. Also right when the call
+            # failed: llm_failed keeps that broader answer out of the cache.
+            f.asx_codes = set()
         elif not f.asx_codes or _may_hide_company(query, f):
             f.asx_codes |= llm_f.asx_codes
         if not f.has_dates:

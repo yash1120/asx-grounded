@@ -85,6 +85,44 @@ def test_rebuilds_each_bracket(answer: str, expected: str) -> None:
     assert verify_citations(answer, RETRIEVED).answer_text == expected
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "# Revenue fell 20%",
+        "# Revenue fell 20%:",
+        "## Dividend cut",
+        "### CBA will exit New Zealand",
+        "**Revenue collapsed**",
+    ],
+)
+def test_a_heading_that_states_a_claim_needs_a_citation(line: str) -> None:
+    assert verify_citations(f"Profit rose [A_1:0].\n{line}", RETRIEVED).uncited_sentences == [line]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "## Results",
+        "# **Dividends**",
+        "## FY26 results",
+        "### Commonwealth Bank (CBA)",
+        "**1H26 Outlook**",
+        "## Capital (CET1):",
+    ],
+)
+def test_a_section_label_needs_no_citation(line: str) -> None:
+    assert verify_citations(f"{line}\nProfit rose [A_1:0].", RETRIEVED).uncited_sentences == []
+
+
+def test_known_verdicts_are_not_checked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_sentence = "Profit rose 5% [A_1:0]."
+    prompts = _stub_llm(monkeypatch, "PARTIAL")
+    known = {first_sentence: verify_module.Support.SUPPORTED}
+    result = verify_citations(TWO_CLAIMS, RETRIEVED, verify_with_llm=True, known_verdicts=known)
+    assert len(prompts) == 1
+    assert [c.verified for c in result.citations] == [True, False]
+
+
 def test_fabricated_ids_are_listed_once() -> None:
     assert verify_citations("One [X_1:0]. Two [X_1:0, X_2:0].", RETRIEVED).fabricated_ids == ["X_1:0", "X_2:0"]
 

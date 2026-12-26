@@ -20,7 +20,10 @@ app = typer.Typer(help="Fail if the eval regressed against the baseline.")
 DEFAULT_MAX_HALLUCINATION_RISE = 0.02
 # About 40 questions feed this rate, so one flipped answer moves it ~2.5pp.
 DEFAULT_MAX_FALSE_REFUSAL_RISE = 0.05
+# Roughly 50-65 answers feed these, so this allows two or three more bad answers.
+DEFAULT_MAX_CITATION_FAULT_RISE = 0.05
 _EPS = 1e-9
+_GATED = ("hallucination_rate", "false_refusal_rate", "fabricated_citation_rate", "uncited_claim_rate")
 
 _MUST_MATCH = {"testset_sha256": "test set", "corpus_sha256": "corpus", "judge_model": "judge model"}
 
@@ -46,6 +49,7 @@ def check(
     *,
     max_hallucination_rise: float = DEFAULT_MAX_HALLUCINATION_RISE,
     max_false_refusal_rise: float = DEFAULT_MAX_FALSE_REFUSAL_RISE,
+    max_citation_fault_rise: float = DEFAULT_MAX_CITATION_FAULT_RISE,
     max_failure_rate: float = DEFAULT_MAX_FAILURE_RATE,
 ) -> list[str]:
     """Return the reasons to block; empty means the gate passes."""
@@ -58,10 +62,8 @@ def check(
         if was is None or was != now:
             problems.append(f"{label} differs from the baseline ({was} -> {now}); regenerate the baseline")
 
-    for key, allowed in (
-        ("hallucination_rate", max_hallucination_rise),
-        ("false_refusal_rate", max_false_refusal_rise),
-    ):
+    allowed_rise = (max_hallucination_rise, max_false_refusal_rise, max_citation_fault_rise, max_citation_fault_rise)
+    for key, allowed in zip(_GATED, allowed_rise, strict=True):
         was, now = baseline["summary"].get(key), new["summary"].get(key)
         if was is None or now is None:
             problems.append(f"{key} is missing ({was} -> {now})")
@@ -83,6 +85,9 @@ def cli(
     baseline: Annotated[Path, typer.Option("--baseline")] = Path("eval/baseline.json"),
     max_hallucination_rise: Annotated[float, typer.Option(min=0, max=1)] = DEFAULT_MAX_HALLUCINATION_RISE,
     max_false_refusal_rise: Annotated[float, typer.Option(min=0, max=1)] = DEFAULT_MAX_FALSE_REFUSAL_RISE,
+    max_citation_fault_rise: Annotated[
+        float, typer.Option(min=0, max=1, help="Applies to fabricated citations and uncited claims separately.")
+    ] = DEFAULT_MAX_CITATION_FAULT_RISE,
     max_failure_rate: Annotated[float, typer.Option(min=0, max=1)] = DEFAULT_MAX_FAILURE_RATE,
 ) -> None:
     if not scoreboard.exists():
@@ -101,13 +106,14 @@ def cli(
         base,
         max_hallucination_rise=max_hallucination_rise,
         max_false_refusal_rise=max_false_refusal_rise,
+        max_citation_fault_rise=max_citation_fault_rise,
         max_failure_rate=max_failure_rate,
     )
     for p in problems:
         typer.echo(f"GATE FAILED: {p}", err=True)
     if problems:
         raise typer.Exit(1)
-    for key in ("hallucination_rate", "false_refusal_rate"):
+    for key in _GATED:
         typer.echo(f"OK {key}: {base['summary'][key]:.3f} -> {new['summary'][key]:.3f}")
 
 

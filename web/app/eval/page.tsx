@@ -51,8 +51,10 @@ function verdictLabel(v: Verdict): { text: string; className: string } {
   if (v.hallucination) return { text: "✕ Hallucination", className: "text-red-300" };
   if (v.factually_correct === false) return { text: "✕ Incorrect", className: "text-red-300" };
   if (v.refusal_correct === false) return { text: "! Wrong refusal behaviour", className: "text-amber-300" };
+  if (v.fabricated_citations?.length) return { text: "! Fabricated citation removed", className: "text-amber-300" };
   if (v.uncited_claims?.length) return { text: "! Uncited claim", className: "text-amber-300" };
   if (v.truncated) return { text: "! Cut off", className: "text-amber-300" };
+  if (v.format_compliant === false) return { text: "! Format not followed", className: "text-amber-300" };
   return { text: "✓ Pass", className: "text-emerald-300" };
 }
 

@@ -176,6 +176,23 @@ class HybridRetriever:
         ]
         return sorted(matches, key=lambda t: t[1], reverse=True)[:k]
 
+    def _drop_stale(self, hits: list[tuple[str, float]], mfilter: MetadataFilter | None) -> list[tuple[str, float]]:
+        """Drop vector hits the local corpus doesn't hold or no longer files under this filter.
+
+        Done before fusion, so an index that has drifted can't take slots from live chunks.
+        """
+        live = [
+            (chunk_id, score)
+            for chunk_id, score in hits
+            if (doc := self._by_chunk.get(chunk_id)) is not None
+            and (mfilter is None or mfilter.allows(doc.asx_code, doc.released_at))
+        ]
+        if len(live) < len(hits):
+            kept = {chunk_id for chunk_id, _ in live}
+            stale = [chunk_id for chunk_id, _ in hits if chunk_id not in kept]
+            log.warning("retrieve.stale_vector_hits", count=len(stale), sample=stale[:3])
+        return live
+
     @staticmethod
     def _rrf(rankings: Iterable[list[tuple[str, float]]]) -> list[tuple[str, float]]:
         totals: dict[str, float] = defaultdict(float)
@@ -209,16 +226,13 @@ class HybridRetriever:
         except _VectorSearchError as exc:
             degraded_reason = str(exc)
             log.error("retrieve.degraded_to_bm25_only", error=degraded_reason)
+        vec_hits = self._drop_stale(vec_hits, mfilter)
         bm25_hits = self._bm25_search(query, depth, mfilter)
         fused = self._rrf([vec_hits, bm25_hits])[:depth]
 
         out: list[RetrievedChunk] = []
-        missing: list[str] = []
         for chunk_id, score in fused:
-            doc = self._by_chunk.get(chunk_id)
-            if doc is None:
-                missing.append(chunk_id)
-                continue
+            doc = self._by_chunk[chunk_id]
             out.append(
                 RetrievedChunk(
                     chunk=Chunk(
@@ -234,8 +248,6 @@ class HybridRetriever:
                     score=score,
                 )
             )
-        if missing:
-            log.warning("retrieve.not_in_bm25_corpus", count=len(missing), sample=missing[:3])
         return RetrievalResult(keep_recent(out, k) if recent else out[:k], degraded_reason)
 
     def page_url(self, chunk_id: str) -> str:

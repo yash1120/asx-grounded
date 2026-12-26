@@ -1,6 +1,6 @@
 """Cross-encoder reranker on top of hybrid retrieval.
 
-We over-fetch 50 candidates from hybrid, then rerank with bge-reranker-large to
+We over-fetch 50 candidates from hybrid, then rerank with ``reranker_model`` to
 keep only the top ``rerank_top_k`` (default 8). The reranker scores each
 (query, chunk) pair jointly, which catches semantic relevance the bi-encoder
 embedding step misses.
@@ -32,8 +32,8 @@ def _passage(candidate: RetrievedChunk) -> str:
 class CrossEncoderReranker:
     """Lazy-loaded BGE reranker."""
 
-    def __init__(self, model_name: str = "BAAI/bge-reranker-large") -> None:
-        self._model_name = model_name
+    def __init__(self, model_name: str | None = None) -> None:
+        self._model_name = model_name or get_settings().reranker_model
         self._model: Any | None = None
         self._load_lock = threading.Lock()  # concurrent first requests must not load it twice
 

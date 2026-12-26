@@ -6,8 +6,9 @@ import anthropic
 import pytest
 
 from asx_grounded import pipeline
+from asx_grounded.agent import verify_citations as verify_module
 from asx_grounded.agent.generate import GenerationResult
-from asx_grounded.agent.verify_citations import verify_citations
+from asx_grounded.agent.verify_citations import Support, verify_citations
 from asx_grounded.models import RetrievedChunk
 from asx_grounded.pipeline import PipelineResult, answer_question
 from asx_grounded.retrieval.filters import MetadataFilter
@@ -224,3 +225,65 @@ def test_support_check_runs_once_on_the_served_text(monkeypatch: pytest.MonkeyPa
 )
 def test_remove_sentences(text: str, expected: str) -> None:
     assert pipeline._remove_sentences(text, ["Gone."]) == expected
+
+
+def _run_checked(monkeypatch: pytest.MonkeyPatch, text: str, verdicts: dict[str, Support]) -> tuple[Any, int]:
+    """Run with ``verify_with_llm``; ``verdicts`` maps a phrase in the claim to the checker's answer."""
+    calls = 0
+
+    def judge(claim: str, sources: list[RetrievedChunk]) -> Support:
+        nonlocal calls
+        calls += 1
+        return next(v for phrase, v in verdicts.items() if phrase in claim)
+
+    monkeypatch.setattr(verify_module, "_judge_claim", judge)
+    result, _ = _run(monkeypatch, [text, text], verify_with_llm=True)
+    return result.response, calls
+
+
+DOUBLED = "CBA doubled its dividend [CBA_001:3]."
+
+
+def test_unsupported_answer_becomes_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp, _ = _run_checked(monkeypatch, DOUBLED, {"doubled": Support.UNSUPPORTED})
+    assert resp.refused
+    assert resp.refusal_reason == pipeline.UNSUPPORTED_REASON
+    assert "doubled" not in resp.answer
+    assert resp.citations == []
+    assert resp.retrieval_debug["unsupported_claims"] == [DOUBLED]
+    assert resp.retrieval_debug["downgraded_to_refusal"] is True
+
+
+def test_only_supported_claims_are_served(monkeypatch: pytest.MonkeyPatch) -> None:
+    verdicts = {"doubled": Support.UNSUPPORTED, "declared": Support.SUPPORTED}
+    resp, calls = _run_checked(monkeypatch, f"1. {DOUBLED}\n2. {GROUNDED}", verdicts)
+    assert not resp.refused
+    assert resp.answer == f"2. {GROUNDED}"
+    assert [c.verified for c in resp.citations] == [True]  # judged on the claims that remain
+    assert resp.retrieval_debug["unsupported_claims"] == [DOUBLED]
+    assert calls == 2  # nothing is checked twice
+
+
+def test_uncited_text_alone_does_not_survive_the_removal(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp, _ = _run_checked(monkeypatch, f"{DOUBLED} {UNCITED}", {"doubled": Support.UNSUPPORTED})
+    assert resp.refused and "jobs" not in resp.answer
+
+
+@pytest.mark.parametrize(
+    ("verdict", "key"),
+    [(Support.PARTIAL, "partially_supported_claims"), (Support.UNCHECKED, "unchecked_claims")],
+)
+def test_partial_and_unchecked_claims_are_served_but_flagged(
+    monkeypatch: pytest.MonkeyPatch, verdict: Support, key: str
+) -> None:
+    resp, _ = _run_checked(monkeypatch, f"{DOUBLED} {GROUNDED}", {"doubled": Support.UNSUPPORTED, "declared": verdict})
+    assert resp.answer == GROUNDED
+    assert resp.retrieval_debug[key] == [GROUNDED]
+    assert [c.verified for c in resp.citations] == [False]
+
+
+def test_claim_heading_triggers_a_retry_and_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = f"{GROUNDED}\n# Revenue fell 20%"
+    result, unused = _run(monkeypatch, [text, text])
+    assert unused == []
+    assert result.response.uncited_claims == ["# Revenue fell 20%"]

@@ -31,7 +31,7 @@ Five design choices distinguish this from a generic RAG demo.
 
 ASX announcement language is half regulatory boilerplate ("Appendix 4D", "substantial holder notice") and half free-form business prose. A pure embedding-based retriever under-weights the regulatory phrases; a pure BM25 retriever misses paraphrases.
 
-`asx-grounded` runs both in parallel, fuses with **Reciprocal Rank Fusion (k=60)**, then reranks the top-50 candidates with a **BGE cross-encoder** to keep the top-8. The reranker is the slowest retrieval step (about 2-5 s for 50 candidates on an Apple-silicon Mac, and slower on a small CPU server); its precision benefit has not been measured yet.
+`asx-grounded` runs both in parallel, fuses with **Reciprocal Rank Fusion (k=60)**, then reranks the top-50 candidates with a **BGE cross-encoder** to keep the top-8. The reranker is the slowest retrieval step (about 4 s for 50 candidates on two CPU cores); its precision benefit has not been measured yet.
 
 ### 2. Citation enforcement, not citation suggestion
 
@@ -55,7 +55,7 @@ The judge grades factual correctness, citation accuracy, citation recall, format
 
 ### 5. Eval-on-PR as a regression gate
 
-Every pull request labelled `run-eval` triggers a full eval run in CI. If the hallucination rate regresses by more than 2 percentage points against the baseline, the PR is blocked. This is the engineering discipline that separates "ran an eval once" from "operates a measured system."
+Every pull request labelled `run-eval` triggers a full eval run in CI. If the hallucination rate regresses by more than 2 percentage points against the baseline, the PR is blocked. It is also blocked if false refusals, fabricated citations or uncited claims rise by more than 5. This is the engineering discipline that separates "ran an eval once" from "operates a measured system."
 
 ## Status
 
@@ -90,7 +90,7 @@ uvicorn asx_grounded.api.main:app --reload --port 8000
 # 5. Run the eval
 python -m asx_grounded.eval.run_eval
 
-# 6. (Optional) UI
+# 6. (Optional) UI. Needs Node 20.19+, 22.13+ or 24+
 cd web && npm install && npm run dev
 ```
 
@@ -123,7 +123,7 @@ user query → metadata filter (regex + LLM fallback)
 | Agent | [`agent/`](src/asx_grounded/agent) | Citation-forced prompt; regex + optional LLM citation verifier |
 | API | [`api/main.py`](src/asx_grounded/api/main.py) | FastAPI; loads retriever + reranker at startup |
 | Eval | [`eval/`](src/asx_grounded/eval) | Opus 4.7 judge; stratified scoreboard JSON |
-| UI | [`web/`](web) | Next.js 14 + Tailwind; renders citation pills + scoreboard |
+| UI | [`web/`](web) | Next.js 16 + Tailwind; renders citation pills + scoreboard |
 
 See [docs/architecture.md](docs/architecture.md) for the full module contracts and [docs/decisions.md](docs/decisions.md) for stack ADRs.
 
