@@ -55,7 +55,7 @@ The judge grades factual correctness, citation accuracy, citation recall, format
 
 ### 5. Eval-on-PR as a regression gate
 
-Every pull request labelled `run-eval` triggers a full eval run in CI. If the hallucination rate regresses by more than 2 percentage points against the baseline, the PR is blocked. This is the engineering discipline that separates "ran an eval once" from "operates a measured system."
+Every pull request labelled `run-eval` triggers a full eval run in CI. If the hallucination rate regresses by more than 2 percentage points against the baseline, the PR is blocked. It is also blocked if false refusals, fabricated citations or uncited claims rise by more than 5. This is the engineering discipline that separates "ran an eval once" from "operates a measured system."
 
 ## Status
 

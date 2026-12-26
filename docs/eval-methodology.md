@@ -102,6 +102,7 @@ For a cheap check, `python -m asx_grounded.eval.run_eval --limit 5` (also `--cat
 Adding the `run-eval` label to a pull request runs the eval, then the gate (`eval/gate.py`). The gate fails if:
 
 - hallucination rate rises more than 2 percentage points, or false-refusal rate more than 5 (so refusing everything does not pass);
+- answers with a fabricated citation, or with an uncited claim, rise more than 5 points;
 - the baseline is missing, or used a different test set, corpus or judge model;
 - the run was partial or had more than 5% failures.
 

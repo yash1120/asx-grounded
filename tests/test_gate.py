@@ -13,7 +13,15 @@ from asx_grounded.eval.gate import app, check
 def _board(*, meta: dict[str, Any] | None = None, **summary: Any) -> dict[str, Any]:
     # Synthetic values for exercising the gate; not eval results.
     return {
-        "summary": {"n_questions": 80, "n_failed": 0, "hallucination_rate": 0.1, "false_refusal_rate": 0.1} | summary,
+        "summary": {
+            "n_questions": 80,
+            "n_failed": 0,
+            "hallucination_rate": 0.1,
+            "false_refusal_rate": 0.1,
+            "fabricated_citation_rate": 0.1,
+            "uncited_claim_rate": 0.1,
+        }
+        | summary,
         "meta": {"partial": False, "testset_sha256": "t", "corpus_sha256": "c", "judge_model": "j"} | (meta or {}),
     }
 
@@ -30,6 +38,9 @@ def test_passes_at_the_threshold_and_on_improvement() -> None:
         (_board(hallucination_rate=0.121), "hallucination_rate regressed"),
         (_board(hallucination_rate=0.0, false_refusal_rate=1.0), "false_refusal_rate regressed"),
         (_board(false_refusal_rate=None), "false_refusal_rate is missing"),
+        (_board(fabricated_citation_rate=0.16), "fabricated_citation_rate regressed"),
+        (_board(uncited_claim_rate=0.16), "uncited_claim_rate regressed"),
+        (_board(uncited_claim_rate=None), "uncited_claim_rate is missing"),
         (_board(n_failed=5), "too many failed"),
         (_board(n_questions=0), "no graded questions"),
         ({"status": "no_results"}, "no graded questions"),
