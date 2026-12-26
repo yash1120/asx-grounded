@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -40,6 +41,8 @@ class Chunk(BaseModel):
     page_num: int | None = None
     text: str
     token_count: int = 0
+    headline: str = ""
+    released_at: datetime | None = None
 
 
 class RetrievedChunk(BaseModel):
@@ -54,6 +57,8 @@ class Citation(BaseModel):
     chunk_id: str
     ann_id: str
     asx_page_url: str
+    page_num: int | None = None
+    headline: str = ""
     verified: bool = False
     verification_note: str = ""
 
@@ -64,7 +69,9 @@ class QueryResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     refused: bool = False
     refusal_reason: str = ""
-    retrieval_debug: dict = Field(default_factory=dict)
+    uncited_claims: list[str] = Field(default_factory=list)  # sentences left in the answer without a valid citation
+    truncated: bool = False  # generation hit the token limit, so the answer may be incomplete
+    retrieval_debug: dict[str, Any] = Field(default_factory=dict)
     latency_ms: int = 0
     model: str = ""
 
@@ -87,3 +94,5 @@ class JudgeVerdict(BaseModel):
     format_compliant: bool
     hallucination: bool
     reasoning: str
+    input_tokens: int = 0
+    output_tokens: int = 0

@@ -1,92 +1,107 @@
-"""Recursive, sentence-aware chunker for parsed announcement text.
+"""Structure-aware chunker for parsed announcement text.
 
-Targets ~600 tokens per chunk with ~100 tokens of overlap. Preserves the
-originating page number in chunk metadata so citations can deep-link back
-to a specific page in the source PDF later.
+Targets ~400 tokens per chunk with ~60 tokens of overlap. Why not the 600/100 in the original plan:
+bge-large-en-v1.5 and the BGE reranker both silently truncate their input at 512 of *their own*
+tokens, and the reranker's budget also covers the query. Counts here come from tiktoken's cl100k_base,
+not the BGE tokenizers. On a sample of live CBA announcements (512 chunks) the reranker's tokenizer
+produced up to 1.19x as many tokens and bge-large's up to 1.01x, so a 400-token chunk plus a query or
+a contextual prefix stays under 512, while 600 would not.
+
+Every chunk is a verbatim slice of its page's text. Pages are chunked independently so ``page_num``
+is exact for citation deep-links; overlap therefore exists only between chunks of the same page, and
+text that runs across a page break is not joined.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from datetime import datetime
+from functools import lru_cache
 
 import tiktoken
 
 from asx_grounded.ingestion.parse_pdf import ParsedPdf
 from asx_grounded.models import Chunk
 
-_TOKENIZER = tiktoken.get_encoding("cl100k_base")
-_SENT_SPLIT = re.compile(r"(?<=[\.\!\?])\s+(?=[A-Z\(])")
+DEFAULT_TARGET_TOKENS = 400
+DEFAULT_OVERLAP_TOKENS = 60
+
+# Boundaries from most to least preferred. A unit is split at the next level only if it is oversized.
+_BOUNDARIES = [
+    re.compile(r"(?<=[\.\!\?])\s+(?=[A-Z\(])"),  # sentences
+    re.compile(r"\n+"),  # lines (table rows)
+    re.compile(r"\s+"),  # words
+]
+
+Span = tuple[int, int]
 
 
-def _token_count(text: str) -> int:
-    return len(_TOKENIZER.encode(text))
+@lru_cache(maxsize=1)
+def _tokenizer() -> tiktoken.Encoding:
+    # Lazy: tiktoken downloads the vocabulary on first use, and importing this module must stay offline.
+    return tiktoken.get_encoding("cl100k_base")
 
 
-def _split_sentences(text: str) -> list[str]:
-    return [s.strip() for s in _SENT_SPLIT.split(text) if s.strip()]
+def token_count(text: str) -> int:
+    return len(_tokenizer().encode(text, disallowed_special=()))
 
 
-def _greedy_pack(
-    sentences: Iterable[str],
-    target_tokens: int,
-    overlap_tokens: int,
-) -> list[str]:
-    chunks: list[str] = []
-    buf: list[str] = []
-    buf_tokens = 0
-    sentences = list(sentences)
-    i = 0
-    while i < len(sentences):
-        s = sentences[i]
-        s_tokens = _token_count(s)
-        if s_tokens > target_tokens:
-            # sentence too long — emit alone, no further packing
-            if buf:
-                chunks.append(" ".join(buf))
-                buf, buf_tokens = [], 0
-            chunks.append(s)
-            i += 1
-            continue
-        if buf_tokens + s_tokens > target_tokens and buf:
-            chunks.append(" ".join(buf))
-            # build overlap tail
-            tail: list[str] = []
-            tail_tokens = 0
-            for prev in reversed(buf):
-                t = _token_count(prev)
-                if tail_tokens + t > overlap_tokens:
-                    break
-                tail.insert(0, prev)
-                tail_tokens += t
-            buf = tail
-            buf_tokens = tail_tokens
-        buf.append(s)
-        buf_tokens += s_tokens
-        i += 1
+def _split_units(text: str, span: Span, max_tokens: int, level: int = 0) -> list[tuple[Span, int]]:
+    """Partition ``span`` into contiguous ``(span, tokens)`` units of at most ``max_tokens`` each."""
+    start, end = span
+    if level > 0:
+        n_tokens = token_count(text[start:end])
+        if n_tokens <= max_tokens or end - start <= 1:
+            return [(span, n_tokens)]
+    if level < len(_BOUNDARIES):
+        cuts = [m.end() for m in _BOUNDARIES[level].finditer(text, start, end) if start < m.end() < end]
+    else:  # one unbroken run of characters: bisect it
+        cuts = [(start + end) // 2]
+    edges = [start, *cuts, end]
+    units: list[tuple[Span, int]] = []
+    for piece in zip(edges, edges[1:], strict=False):
+        units.extend(_split_units(text, piece, max_tokens, level + 1))
+    return units
+
+
+def _pack(units: list[tuple[Span, int]], target_tokens: int, overlap_tokens: int) -> list[Span]:
+    """Greedily merge adjacent units into spans, each repeating up to ``overlap_tokens`` of the last."""
+    spans: list[Span] = []
+    buf: list[tuple[Span, int]] = []
+    total = 0
+    for unit in units:
+        if buf and total + unit[1] > target_tokens:
+            spans.append((buf[0][0][0], buf[-1][0][1]))
+            # Keep the tail as overlap, but never so much that the next unit no longer fits.
+            budget = min(overlap_tokens, target_tokens - unit[1])
+            while buf and total > budget:
+                total -= buf.pop(0)[1]
+        buf.append(unit)
+        total += unit[1]
     if buf:
-        chunks.append(" ".join(buf))
-    return chunks
+        spans.append((buf[0][0][0], buf[-1][0][1]))
+    return spans
 
 
 def chunk_pdf(
     parsed: ParsedPdf,
     asx_code: str,
-    target_tokens: int = 600,
-    overlap_tokens: int = 100,
+    target_tokens: int = DEFAULT_TARGET_TOKENS,
+    overlap_tokens: int = DEFAULT_OVERLAP_TOKENS,
+    headline: str = "",
+    released_at: datetime | None = None,
 ) -> list[Chunk]:
-    """Chunk a parsed PDF into retrievable units.
-
-    Chunking is per-page so the page_num metadata is preserved exactly.
-    Cross-page context is handled by the overlap from the previous chunk's tail.
-    """
+    """Chunk a parsed PDF into retrievable units, page by page."""
     chunks: list[Chunk] = []
-    chunk_idx = 0
     for page in parsed.pages:
-        if not page.text:
+        if not page.text.strip():
             continue
-        sentences = _split_sentences(page.text)
-        for chunk_text in _greedy_pack(sentences, target_tokens, overlap_tokens):
+        units = _split_units(page.text, (0, len(page.text)), target_tokens)
+        for start, end in _pack(units, target_tokens, overlap_tokens):
+            text = page.text[start:end].strip()
+            if not text:
+                continue
+            chunk_idx = len(chunks)
             chunks.append(
                 Chunk(
                     chunk_id=f"{parsed.ann_id}:{chunk_idx}",
@@ -94,9 +109,10 @@ def chunk_pdf(
                     asx_code=asx_code,
                     chunk_idx=chunk_idx,
                     page_num=page.page_num,
-                    text=chunk_text,
-                    token_count=_token_count(chunk_text),
+                    text=text,
+                    token_count=token_count(text),
+                    headline=headline,
+                    released_at=released_at,
                 )
             )
-            chunk_idx += 1
     return chunks

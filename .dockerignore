@@ -1,0 +1,21 @@
+# Secrets
+.env
+.env.*
+
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+.ruff_cache
+.mypy_cache
+tests
+docs
+web
+
+# Of data/, only the two files the API serves from belong in the image.
+data/*
+!data/processed
+data/processed/*
+!data/processed/bm25_corpus.jsonl
+!data/processed/scoreboard.json

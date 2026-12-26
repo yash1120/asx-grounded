@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from asx_grounded.ingestion.parse_pdf import _scrub
+from pathlib import Path
+
+from asx_grounded.ingestion.parse_pdf import _scrub, parse_pdf
+from tests.pdf_fixtures import scanned_page, text_page, write_pdf
 
 # _scrub is module-private boilerplate-stripping; import it directly and feed it
 # raw strings (no PDF / pdfplumber needed).
@@ -36,7 +39,7 @@ def test_scrub_removes_page_x_of_y_footer() -> None:
 
 
 def test_scrub_removes_bare_page_numbers() -> None:
-    raw = "First paragraph of disclosure.\n3\nSecond paragraph of disclosure."
+    raw = "First paragraph of disclosure.\nSecond paragraph of disclosure.\n3"
     out = _scrub(raw)
     lines = out.splitlines()
     assert "3" not in lines  # the standalone page-number line is gone
@@ -45,8 +48,8 @@ def test_scrub_removes_bare_page_numbers() -> None:
 
 
 def test_scrub_keeps_numbers_embedded_in_text() -> None:
-    # A bare-number line is boilerplate, but a number inside a sentence is content.
-    raw = "The dividend is $2.40 per share.\n42\nRecord date is 14 February 2026."
+    # A bare number at the page edge is boilerplate, but a number inside a sentence is content.
+    raw = "The dividend is $2.40 per share.\nRecord date is 14 February 2026.\n42"
     out = _scrub(raw)
     assert "$2.40" in out
     assert "14 February 2026" in out
@@ -88,8 +91,8 @@ def test_scrub_combines_all_boilerplate_rules() -> None:
         "ASX Announcement\n"
         "Page 1 of 3\n"
         "Commonwealth Bank of Australia declares a fully-franked dividend of $2.40.\n"
-        "1\n"
         "The record date is 14 February 2026.\n"
+        "1\n"
         "© 2026 Commonwealth Bank of Australia. All rights reserved.\n"
     )
     out = _scrub(raw)
@@ -119,3 +122,21 @@ def test_scrub_empty_string() -> None:
 def test_scrub_only_boilerplate_yields_empty() -> None:
     raw = "ASX Announcement\nPage 1 of 2\n5\n"
     assert _scrub(raw) == ""
+
+
+def test_margin_stamp_is_dropped_and_scanned_page_flagged(tmp_path: Path) -> None:
+    path = write_pdf(tmp_path / "mixed.pdf", [text_page("Dividend of 2.40 per share."), scanned_page()])
+    parsed = parse_pdf(path, ann_id="A")
+    assert [p.text for p in parsed.pages] == ["Dividend of 2.40 per share.", ""]
+    assert [p.needs_ocr for p in parsed.pages] == [False, True]
+    assert not parsed.image_only
+
+
+def test_stamped_scan_is_image_only(tmp_path: Path) -> None:
+    parsed = parse_pdf(write_pdf(tmp_path / "scan.pdf", [scanned_page()]), ann_id="A")
+    assert parsed.image_only
+
+
+def test_scrub_keeps_digit_only_table_values() -> None:
+    out = _scrub("Dividend per share (cents)\n250\nRecord date\n19 February 2026\n7")
+    assert out == "Dividend per share (cents)\n250\nRecord date\n19 February 2026"

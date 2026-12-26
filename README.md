@@ -31,7 +31,7 @@ Five design choices distinguish this from a generic RAG demo.
 
 ASX announcement language is half regulatory boilerplate ("Appendix 4D", "substantial holder notice") and half free-form business prose. A pure embedding-based retriever under-weights the regulatory phrases; a pure BM25 retriever misses paraphrases.
 
-`asx-grounded` runs both in parallel, fuses with **Reciprocal Rank Fusion (k=60)**, then reranks the top-50 candidates with a **BGE cross-encoder** to keep the top-8. The reranker is a one-time ~150ms cost that materially improves precision; the impact is measured in the eval.
+`asx-grounded` runs both in parallel, fuses with **Reciprocal Rank Fusion (k=60)**, then reranks the top-50 candidates with a **BGE cross-encoder** to keep the top-8. The reranker is the slowest retrieval step (about 2-5 s for 50 candidates on an Apple-silicon Mac, and slower on a small CPU server); its precision benefit has not been measured yet.
 
 ### 2. Citation enforcement, not citation suggestion
 
@@ -49,9 +49,9 @@ Refusal calibration is then a measured metric — both *correct refusal* on unan
 
 ### 4. Stratified eval with a stronger judge
 
-The test set is stratified across five categories — `answerable`, `unanswerable`, `time_bounded`, `comparative`, `adversarial` — with hand-labelled expected behaviour for each. **Claude Sonnet 4.6 serves; Claude Opus 4.7 judges.** Running a stronger model as the grader reduces the risk that the judge shares the generator's blind spots, and the eval set is small enough (~80 questions) that the cost stays under a couple of dollars per run.
+The test set is stratified across five categories — `answerable`, `unanswerable`, `time_bounded`, `comparative`, `adversarial` — with hand-labelled expected behaviour for each. **Claude Sonnet 4.6 serves; Claude Opus 4.7 judges.** Running a stronger model as the grader reduces the risk that the judge shares the generator's blind spots, and the eval set is small enough (80 questions) to keep the cost of a run bounded; the scoreboard records the actual spend.
 
-The judge returns six structured fields per question: factual correctness, citation accuracy, citation recall, refusal correctness, format compliance, and a free-text reasoning trace. These are aggregated into the public scoreboard at `/eval`.
+The judge grades factual correctness, citation accuracy, citation recall, format compliance and hallucination, with a free-text reasoning trace. Refusal behaviour is computed mechanically from the labels, not judged. A judge failure is recorded as a failure, never as a pass. Results are aggregated into the public scoreboard at `/eval`.
 
 ### 5. Eval-on-PR as a regression gate
 
@@ -59,10 +59,14 @@ Every pull request labelled `run-eval` triggers a full eval run in CI. If the ha
 
 ## Status
 
-- [ ] W1 — Ingest the ASX 50 corpus
-- [ ] W2 — Hybrid retrieval + grounded generation
-- [ ] W3 — Eval harness + scoreboard
-- [ ] W4 — UI, deploy, broadcast
+| Milestone | Code | Run for real |
+|---|---|---|
+| W1 — Ingestion | done | CBA × 30 days only; full ASX 50 × 12 months pending |
+| W2 — Retrieval + grounded generation | done | retrieval yes; generation needs an API key |
+| W3 — Eval harness, 80 questions, CI gate | done | **no eval has been run yet, so there are no published numbers** |
+| W4 — UI, deploy config | done | not deployed; no demo video |
+
+The Postgres metadata layer in plan.md is not implemented: date and company filters run on Qdrant payload indexes.
 
 See [plan.md](plan.md) for the 4-weekend build plan and [BACKLOG.md](BACKLOG.md) for what's deliberately out of v1 scope.
 
@@ -75,7 +79,8 @@ uv sync   # or: pip install -e ".[dev]"
 # 2. Configure
 cp .env.example .env   # fill in ANTHROPIC_API_KEY, QDRANT_URL, etc.
 
-# 3. Ingest a small sample (3 companies, last 30 days)
+# 3. Ingest a small sample (3 companies, last 30 days). Scanned pages need the `tesseract` binary.
+#    Full corpus: --universe asx50 --days 365
 python -m asx_grounded.ingestion.fetch_asx --codes CBA,BHP,WBC --days 30
 python -m asx_grounded.ingestion.embed
 
@@ -94,7 +99,7 @@ Tests run without network access: `pytest -q`.
 ## Architecture
 
 ```
-ASX announcements → ingestion → Qdrant + Postgres
+ASX announcements → ingestion → Qdrant + BM25 snapshot
                                     │
 user query → metadata filter (regex + LLM fallback)
            → hybrid retrieval (BM25 + vector + RRF)
@@ -124,7 +129,7 @@ See [docs/architecture.md](docs/architecture.md) for the full module contracts a
 
 ## Eval methodology
 
-The differentiator. Six metrics on a stratified, hand-labelled test set, graded by Claude Opus 4.7. The seed test set ships in [src/asx_grounded/eval/testset.jsonl](src/asx_grounded/eval/testset.jsonl); launch target is 80 questions across five categories. CI runs the eval on labelled PRs and blocks regressions.
+The differentiator. Six metrics on a stratified, hand-labelled test set, graded by Claude Opus 4.7. The 80-question test set, across five categories, ships in [src/asx_grounded/eval/testset.jsonl](src/asx_grounded/eval/testset.jsonl). CI runs the eval on labelled PRs and blocks regressions.
 
 Full methodology, including known limitations and failure-mode analysis, in [docs/eval-methodology.md](docs/eval-methodology.md) — this doubles as the launch blog post.
 

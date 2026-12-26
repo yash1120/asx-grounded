@@ -1,0 +1,165 @@
+{
+  "data": {
+    "items": [
+      {
+        "announcementTypes": [
+          "Dividend Record Date",
+          "Dividend Pay Date",
+          "Dividend Rate"
+        ],
+        "companies": [
+          {
+            "symbolDisplay": "CBA"
+          }
+        ],
+        "companyInfo": [
+          {
+            "symbol": "CBA",
+            "xid": "70547",
+            "ASXSecurityType": 1,
+            "displayName": "COMMONWEALTH BANK OF AUSTRALIA.",
+            "issueType": "CS",
+            "issueTypeName": "Common Stock",
+            "issueTypeCode": 1,
+            "isin": "AU000000CBA7",
+            "xidEntity": 204245597,
+            "sector": "Financials",
+            "industryGroup": "Banks",
+            "industry": "Banks",
+            "subIndustry": "Diversified Banks"
+          }
+        ],
+        "date": "2026-12-16T22:54:27.000Z",
+        "documentKey": "2924-03175788-2A1717468",
+        "fileSize": "12KB",
+        "headline": "Dividend/Distribution - CBAPM",
+        "isPriceSensitive": false,
+        "symbol": "CBA",
+        "symbolsSecondary": [
+          "CBA",
+          ""
+        ],
+        "url": ""
+      },
+      {
+        "announcementTypes": [
+          "Company Administration - Other"
+        ],
+        "companies": [
+          {
+            "symbolDisplay": "CBA"
+          }
+        ],
+        "companyInfo": [
+          {
+            "symbol": "CBA",
+            "xid": "70547",
+            "ASXSecurityType": 1,
+            "displayName": "COMMONWEALTH BANK OF AUSTRALIA.",
+            "issueType": "CS",
+            "issueTypeName": "Common Stock",
+            "issueTypeCode": 1,
+            "isin": "AU000000CBA7",
+            "xidEntity": 204245597,
+            "sector": "Financials",
+            "industryGroup": "Banks",
+            "industry": "Banks",
+            "subIndustry": "Diversified Banks"
+          }
+        ],
+        "date": "2026-12-08T21:26:55.000Z",
+        "documentKey": "2924-03172595-2A1716074",
+        "fileSize": "204KB",
+        "headline": "Commonwealth Bank Executive Leadership Team update",
+        "isPriceSensitive": false,
+        "symbol": "CBA",
+        "symbolsSecondary": [
+          "CBA",
+          ""
+        ],
+        "url": ""
+      },
+      {
+        "announcementTypes": [
+          "Becoming a substantial holder"
+        ],
+        "companies": [
+          {
+            "symbolDisplay": "KAR"
+          },
+          {
+            "symbolDisplay": "CBA"
+          }
+        ],
+        "companyInfo": [
+          {
+            "symbol": "KAR",
+            "xid": "175807",
+            "ASXSecurityType": 1,
+            "displayName": "KAROON ENERGY LTD",
+            "issueType": "CS",
+            "issueTypeName": "Common Stock",
+            "issueTypeCode": 1,
+            "isin": "AU000000KAR6",
+            "xidEntity": 204201520,
+            "sector": "Energy",
+            "industryGroup": "Energy",
+            "industry": "Oil, Gas & Consumable Fuels",
+            "subIndustry": "Oil & Gas Exploration & Production"
+          }
+        ],
+        "date": "2026-12-02T02:02:33.000Z",
+        "documentKey": "2924-03169989-3A708089",
+        "fileSize": "261KB",
+        "headline": "Becoming a substantial holder from CBA",
+        "isPriceSensitive": false,
+        "symbol": "KAR",
+        "symbolsSecondary": [
+          "KAR",
+          "CBA",
+          ""
+        ],
+        "url": ""
+      },
+      {
+        "announcementTypes": [
+          "Legal Proceedings"
+        ],
+        "companies": [
+          {
+            "symbolDisplay": "CBA"
+          }
+        ],
+        "companyInfo": [
+          {
+            "symbol": "CBA",
+            "xid": "70547",
+            "ASXSecurityType": 1,
+            "displayName": "COMMONWEALTH BANK OF AUSTRALIA.",
+            "issueType": "CS",
+            "issueTypeName": "Common Stock",
+            "issueTypeCode": 1,
+            "isin": "AU000000CBA7",
+            "xidEntity": 204245597,
+            "sector": "Financials",
+            "industryGroup": "Banks",
+            "industry": "Banks",
+            "subIndustry": "Diversified Banks"
+          }
+        ],
+        "date": "2026-12-02T01:24:08.000Z",
+        "documentKey": "2924-03169971-2A1714433",
+        "fileSize": "177KB",
+        "headline": "CBA successful in Shareholder Class Actions",
+        "isPriceSensitive": false,
+        "symbol": "CBA",
+        "symbolsSecondary": [
+          "CBA",
+          ""
+        ],
+        "url": ""
+      }
+    ],
+    "count": 4
+  }
+}

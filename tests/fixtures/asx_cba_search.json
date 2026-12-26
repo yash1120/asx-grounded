@@ -1,0 +1,19 @@
+{
+  "data": {
+    "items": [
+      {
+        "displayName": "COMMONWEALTH BANK OF AUSTRALIA.",
+        "industryGroup": "Banks",
+        "issueType": "CS",
+        "marketCap": 268540504588,
+        "priceChangeOneWeekPercent": 4.3191089814155195,
+        "priceLast": 161.1,
+        "securityType": 1,
+        "symbol": "CBA",
+        "xid": "70547",
+        "xidEntity": 204245597
+      }
+    ],
+    "sparkChartBaseUrl": "https://asx.api.cmfyapp.com/apiman-gateway/MOD/chartworks-image/1.0/Chart/sparkLine"
+  }
+}
