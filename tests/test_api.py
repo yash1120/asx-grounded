@@ -93,13 +93,15 @@ def test_cache_key_covers_everything_that_changes_the_answer(
     harness.ask(verify_with_llm=True)
     config.generator_model = "another-model"
     harness.ask()
+    config.reranker_model = "another-reranker"
+    harness.ask()
     monkeypatch.setattr(main, "_answer_source", lambda: "a new prompt")
     harness.ask()
     monkeypatch.setattr(main._State, "corpus_version", "a new corpus")
     harness.ask()
     monkeypatch.setattr(main, "datetime", SimpleNamespace(now=lambda tz: SimpleNamespace(date=lambda: "tomorrow")))
     harness.ask()
-    assert len(harness.calls) == 7
+    assert len(harness.calls) == 8
 
 
 @pytest.mark.parametrize(

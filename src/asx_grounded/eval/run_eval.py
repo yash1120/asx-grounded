@@ -277,6 +277,7 @@ def run_eval(
 
     meta: dict[str, Any] = {
         "generator_model": settings.generator_model,
+        "reranker_model": settings.reranker_model,
         "judge_model": settings.judge_model,
         "testset": str(testset_path),
         "testset_sha256": file_sha256(testset_path),

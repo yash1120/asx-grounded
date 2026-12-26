@@ -24,11 +24,11 @@ Short-form ADRs. Each captures a decision, alternatives considered, and the trad
 
 **Context.** ASX announcement language includes regulatory phrases ("substantial holder", "Appendix 3X") that a bi-encoder embedding under-weights, and proper nouns (ASX codes) that BM25 captures exactly. Either alone leaves recall on the table.
 
-**Decision.** Run both in parallel, fuse with Reciprocal Rank Fusion (k=60), rerank the top-50 with `bge-reranker-large` to top-8.
+**Decision.** Run both in parallel, fuse with Reciprocal Rank Fusion (k=60), rerank the top-50 with `bge-reranker-base` to top-8 (originally `bge-reranker-large`, see trade-offs).
 
 **Alternatives.** Vector-only (cheaper, lower recall on regulatory queries); weighted sum (parameter to tune, more brittle); ColBERT (operationally heavier).
 
-**Trade-offs.** The reranker dominates retrieval latency: about 2-5 s per query on an Apple-silicon Mac, and roughly 0.2 s per candidate on two of its CPU cores (so ~10 s for 50). A smaller reranker or fewer candidates may be needed on Fly. The recall and precision lift has not been measured yet.
+**Trade-offs.** The reranker dominates retrieval latency. For 50 candidates on two Apple-silicon CPU cores, `bge-reranker-large` took about 14 s and `bge-reranker-base` about 4 s, so the smaller model is the default. On 13 valid questions over one month of CBA filings, both ranked the same announcement first for 9. Two more differed only between near-identical notices. The smaller model did worse on "most recent CBAPM distribution", where the right notice came third instead of first. That is agreement, not accuracy: precision needs labelled citations and has not been measured. To go back, set `RERANKER_MODEL=BAAI/bge-reranker-large` and `MIN_RELEVANCE_SCORE=0.01`.
 
 ---
 

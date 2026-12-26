@@ -24,7 +24,10 @@ class Settings(BaseSettings):
 
     retrieval_top_k: int = 50
     rerank_top_k: int = 8
-    min_relevance_score: float = 0.01  # drops clearly unrelated text only; weak matches are left to the model to refuse
+    reranker_model: str = "BAAI/bge-reranker-base"
+    # Drops clearly unrelated text only; weak matches are left to the model to refuse.
+    # Score scales differ by reranker: use about 0.01 with bge-reranker-large.
+    min_relevance_score: float = 0.002
 
     asx_user_agent: str = "asx-grounded/0.1 (research)"
     asx_rate_limit_per_sec: float = 1.0
