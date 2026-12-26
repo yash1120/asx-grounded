@@ -5,14 +5,24 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from qdrant_client import QdrantClient
+from qdrant_client.http import models as qm
+from typer.testing import CliRunner
 
 from asx_grounded.ingestion import embed, ocr
-from asx_grounded.ingestion.embed import BGE_QUERY_INSTRUCTION, MAX_EMBED_TOKENS, Embedder, index_corpus
+from asx_grounded.ingestion.embed import (
+    BGE_QUERY_INSTRUCTION,
+    MAX_EMBED_TOKENS,
+    Embedder,
+    IndexingError,
+    IndexReport,
+    index_corpus,
+)
 from asx_grounded.ingestion.fetch_asx import _write_manifest
 from asx_grounded.ingestion.parse_pdf import ParsedPage, ParsedPdf
 from asx_grounded.models import Announcement, Chunk
@@ -71,10 +81,26 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def _run(data_dir: Path, client: QdrantClient, embedder: FakeEmbedder | None = None) -> tuple[int, list[dict]]:
+def _run(
+    data_dir: Path, client: QdrantClient, embedder: FakeEmbedder | None = None, allow_shrink: bool = False
+) -> tuple[IndexReport, list[dict]]:
     out = data_dir.parent / "processed" / "bm25.jsonl"
-    total = index_corpus(data_dir, out, client, embedder or FakeEmbedder(), _COLLECTION, dim=2, batch_size=2)
-    return total, [json.loads(line) for line in out.read_text().splitlines()]
+    report = index_corpus(
+        data_dir,
+        out,
+        client,
+        embedder or FakeEmbedder(),
+        _COLLECTION,
+        dim=2,
+        batch_size=2,
+        allow_shrink=allow_shrink,
+    )
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    # Whatever happened, both indexes hold the same chunks under the expected ids.
+    points = _points(client)
+    assert {embed._point_id(r["chunk_id"]): r for r in rows} == {i: embed._bm25_record(p) for i, p in points.items()}
+    assert report.chunks == len(rows)
+    return report, rows
 
 
 def _points(client: QdrantClient) -> dict[str, dict]:
@@ -84,10 +110,10 @@ def _points(client: QdrantClient) -> dict[str, dict]:
 
 def test_three_docs_reach_both_indexes_identically(data_dir: Path) -> None:
     client, embedder = QdrantClient(":memory:"), FakeEmbedder()
-    total, rows = _run(data_dir, client, embedder)
+    report, rows = _run(data_dir, client, embedder)
     payloads = list(_points(client).values())
 
-    assert total == len(rows) == len(payloads)
+    assert report.problems == []
     assert {r["ann_id"] for r in rows} == {"doc-a", "doc-b", "doc-c"}
     assert all(set(r) == _BM25_KEYS for r in rows)
     assert {(r["chunk_id"], r["text"]) for r in rows} == {(p["chunk_id"], p["text"]) for p in payloads}
@@ -123,8 +149,125 @@ def test_announcement_in_two_folders_is_indexed_once_under_its_manifest_code(dat
 
 def test_unreadable_pdf_does_not_stop_the_run(data_dir: Path) -> None:
     (data_dir / "pdfs" / "BHP" / "doc-b.pdf").write_bytes(b"%PDF-garbage")
-    _, rows = _run(data_dir, QdrantClient(":memory:"))
+    report, rows = _run(data_dir, QdrantClient(":memory:"))
     assert {r["ann_id"] for r in rows} == {"doc-a", "doc-c"}
+    assert len(report.problems) == 1
+    assert "doc-b" in report.problems[0] and "NOT indexed" in report.problems[0]
+
+
+def test_removed_pdf_leaves_both_indexes(data_dir: Path) -> None:
+    client = QdrantClient(":memory:")
+    _run(data_dir, client)
+    (data_dir / "pdfs" / "BHP" / "doc-b.pdf").unlink()
+    report, rows = _run(data_dir, client)  # one chunk of many: under the shrink limit
+    assert {r["ann_id"] for r in rows} == {"doc-a", "doc-c"}
+    assert report.problems == []
+
+
+def test_large_shrink_is_refused_before_anything_changes(data_dir: Path, tmp_path: Path) -> None:
+    client = QdrantClient(":memory:")
+    _run(data_dir, client)
+    out = data_dir.parent / "processed" / "bm25.jsonl"
+    points, snapshot = _points(client), out.read_bytes()
+    write_pdf(data_dir / "pdfs" / "ANZ" / "doc-new.pdf", [text_page("New.")])
+    (data_dir / "pdfs" / "CBA" / "doc-a.pdf").unlink()
+
+    with pytest.raises(IndexingError, match="--allow-shrink"):
+        _run(data_dir, client)
+    assert (_points(client), out.read_bytes()) == (points, snapshot)
+
+    _, rows = _run(data_dir, client, allow_shrink=True)
+    assert {r["ann_id"] for r in rows} == {"doc-b", "doc-c", "doc-new"}
+
+
+def test_pdf_that_becomes_unreadable_keeps_its_indexed_chunks(data_dir: Path) -> None:
+    client = QdrantClient(":memory:")
+    _, before = _run(data_dir, client)
+    (data_dir / "pdfs" / "CBA" / "doc-a.pdf").write_bytes(b"%PDF-garbage")
+    embedder = FakeEmbedder()
+    report, after = _run(data_dir, client, embedder)
+    assert after == before
+    assert not any("CBA" in t for t in embedder.texts)  # nothing re-embedded for it
+    assert len(report.problems) == 1 and "kept" in report.problems[0]
+
+
+def _ocr_returning(pages: dict[int, str]) -> Callable[..., ParsedPdf]:
+    """An ``ocr_pdf`` that OCRs only ``pages``; any other requested page counts as failed."""
+
+    def fake(path: Path, ann_id: str, page_nums: list[int]) -> ParsedPdf:
+        return ParsedPdf(ann_id, [ParsedPage(n, t) for n, t in pages.items() if n in page_nums], 0, False)
+
+    return fake
+
+
+def test_ocr_failure_keeps_indexed_scan_but_a_blank_scan_clears_it(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_pdf(data_dir / "pdfs" / "WBC" / "doc-c.pdf", [scanned_page(), scanned_page()])
+    client = QdrantClient(":memory:")
+    _, before = _run(data_dir, client)
+    assert sum(r["ann_id"] == "doc-c" for r in before) == 2
+
+    for recovered in ({}, {1: "Scanned Westpac notice."}):  # engine missing; page 2 fails
+        monkeypatch.setattr(ocr, "ocr_pdf", _ocr_returning(recovered))
+        report, rows = _run(data_dir, client)
+        assert rows == before
+        assert len(report.problems) == 1 and "kept the 2 chunks" in report.problems[0]
+
+    monkeypatch.setattr(ocr, "ocr_pdf", _ocr_returning({1: "", 2: ""}))
+    report, rows = _run(data_dir, client)
+    assert not any(r["ann_id"] == "doc-c" for r in rows)
+    assert report.problems == []
+
+
+def test_partly_ocrd_new_scan_is_indexed_and_reported(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_pdf(data_dir / "pdfs" / "WBC" / "doc-c.pdf", [scanned_page(), scanned_page()])
+    client = QdrantClient(":memory:")
+    monkeypatch.setattr(ocr, "ocr_pdf", _ocr_returning({1: "Page one."}))
+    report, rows = _run(data_dir, client)
+    assert [r["text"] for r in rows if r["ann_id"] == "doc-c"] == ["Page one."]
+    assert "pages [2]" in report.problems[0] and "indexed the 1 chunks" in report.problems[0]
+
+    # What was indexed lacks page 2 as well, so a rerun that now recovers page 1 differently replaces it.
+    monkeypatch.setattr(ocr, "ocr_pdf", _ocr_returning({1: "Page one, better."}))
+    _, rows = _run(data_dir, client)
+    assert [r["text"] for r in rows if r["ann_id"] == "doc-c"] == ["Page one, better."]
+
+
+def test_points_under_old_ids_are_replaced(data_dir: Path) -> None:
+    client = QdrantClient(":memory:")
+    _run(data_dir, client)
+    client.upsert(
+        _COLLECTION, [qm.PointStruct(id=12345, vector=[1.0, 0.0], payload={"chunk_id": "doc-b:0", "ann_id": "doc-b"})]
+    )
+    (data_dir / "pdfs" / "BHP" / "doc-b.pdf").write_bytes(b"%PDF-garbage")
+    _run(data_dir, client)
+    assert "12345" not in _points(client)
+
+
+def test_nothing_readable_keeps_previous_snapshot(data_dir: Path) -> None:
+    _run(data_dir, QdrantClient(":memory:"))
+    out = data_dir.parent / "processed" / "bm25.jsonl"
+    before = out.read_bytes()
+    for path in data_dir.glob("pdfs/*/*.pdf"):
+        path.write_bytes(b"%PDF-garbage")
+    with pytest.raises(IndexingError, match="none of the 3"):
+        _run(data_dir, QdrantClient(":memory:"))
+    assert out.read_bytes() == before
+
+
+def test_cli_prints_problems_and_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
+    def outcome(*_: object, allow_shrink: bool, **__: object) -> IndexReport:
+        if not allow_shrink:
+            raise IndexingError("would delete most of the index")
+        return IndexReport(chunks=5, problems=["doc-b: unreadable PDF; NOT indexed"])
+
+    monkeypatch.setattr(embed, "QdrantClient", lambda **_: None)
+    monkeypatch.setattr(embed, "index_corpus", outcome)
+    refused = CliRunner().invoke(embed.app, [])
+    assert refused.exit_code == 1 and "would delete" in refused.output
+    done = CliRunner().invoke(embed.app, ["--allow-shrink"])
+    assert done.exit_code == 0 and "WARNING: 1 announcements" in done.output and "doc-b" in done.output
 
 
 def test_failed_run_keeps_previous_bm25_snapshot(data_dir: Path) -> None:

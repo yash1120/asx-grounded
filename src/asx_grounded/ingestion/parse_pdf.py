@@ -8,7 +8,7 @@ are flagged with ``needs_ocr`` so ``ocr.fill_scanned_pages`` can recover them.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,7 @@ class ParsedPdf:
     pages: list[ParsedPage]
     total_chars: int
     image_only: bool
+    failed_pages: list[int] = field(default_factory=list)  # OCR was needed but errored: text unknown, not absent
 
     @property
     def full_text(self) -> str:

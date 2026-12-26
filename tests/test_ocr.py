@@ -45,15 +45,18 @@ class _FakePage:
 
 
 class _FakeDocument:
-    """Iterable PdfDocument stand-in. ``page_texts`` is the OCR output per page."""
+    """Indexable PdfDocument stand-in. ``page_texts`` is the OCR output per page."""
 
     closed = False
 
     def __init__(self, page_texts: list[str]) -> None:
         self._pages = [_FakePage(t) for t in page_texts]
 
-    def __iter__(self):
-        return iter(self._pages)
+    def __len__(self) -> int:
+        return len(self._pages)
+
+    def __getitem__(self, index: int) -> _FakePage:
+        return self._pages[index]
 
     def close(self) -> None:
         type(self).closed = True
@@ -202,7 +205,29 @@ def test_fill_scanned_pages_ocrs_every_page_of_image_only_pdf(monkeypatch: pytes
     assert not filled.image_only
 
 
-def test_fill_scanned_pages_keeps_native_text_when_ocr_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fill_scanned_pages_blank_ocr_is_not_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_engine(monkeypatch, ["", "", ""])
     parsed = _mixed()
     assert fill_scanned_pages(parsed, Path("x.pdf")) == parsed
+
+
+def test_failed_page_is_reported_and_others_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    def flaky(image: str) -> str:
+        if image == "bad":
+            raise RuntimeError("render error")
+        return image
+
+    _install_fake_engine(monkeypatch, ["ocr one", "bad", ""])
+    monkeypatch.setattr(sys.modules["pytesseract"], "image_to_string", flaky)
+    parsed = ParsedPdf("SCAN", [ParsedPage(n, "") for n in (1, 2, 3)], total_chars=0, image_only=True)
+    filled = fill_scanned_pages(parsed, Path("x.pdf"))
+    assert [p.text for p in filled.pages] == ["ocr one", "", ""]
+    assert filled.failed_pages == [2]  # page 3 was OCR'd and really is blank
+    assert not filled.image_only
+
+
+def test_missing_engine_reports_every_target_page_and_keeps_native_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pytesseract", None)  # makes the import raise
+    filled = fill_scanned_pages(_mixed(), Path("x.pdf"))
+    assert filled.pages == _mixed().pages
+    assert filled.failed_pages == [2]

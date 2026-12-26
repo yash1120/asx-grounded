@@ -163,6 +163,28 @@ async def test_listing_is_marked_truncated_at_the_page_cap(client: AsxClient, mo
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    ("last_page", "n_items", "truncated"), [([200], 200, False), ([], 199, True), ([5], 199, True)]
+)
+async def test_overlapping_pages_do_not_end_the_listing_early(
+    client: AsxClient, last_page: list[int], n_items: int, truncated: bool
+) -> None:
+    respx.get(ASX_SEARCH_URL).respond(json=_fixture("asx_cba_search.json"))
+    pages = [range(1, 101), range(100, 200), last_page]  # key 100 is on both of the first two
+    respx.get(ASX_LISTING_URL).mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"count": 200, "items": [{"documentKey": str(k)} for k in page]}})
+            for page in pages
+        ]
+    )
+
+    listing = await client.list_announcements("CBA", _SINCE)
+
+    assert len(listing.items) == n_items
+    assert listing.truncated is truncated
+
+
+@respx.mock
 async def test_unresolved_entity_falls_back_to_latest_five_and_says_so(client: AsxClient) -> None:
     respx.get(ASX_SEARCH_URL).respond(json={"data": {"items": []}})
     respx.get(ASX_LATEST_URL.format(code="CBA")).respond(json=_fixture("asx_cba_listing.json"))

@@ -12,9 +12,11 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import Field
 
@@ -59,10 +61,21 @@ def file_sha256(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def shared_fields(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The fields that filtering and citations read, normalised so either index's copy compares equal."""
+    return {
+        "asx_code": record.get("asx_code"),
+        "released_at": parse_released(record.get("released_at")),  # aware, so compares as an instant
+        "page_num": record.get("page_num"),
+        "asx_page_url": record.get("asx_page_url") or "",
+    }
+
+
 @dataclass(slots=True)
 class Corpus:
     n_chunks: int = 0
     texts: dict[str, str] = field(default_factory=dict)  # chunk_id -> text
+    fields: dict[str, dict[str, Any]] = field(default_factory=dict)  # chunk_id -> shared_fields
     # asx_code -> Sydney release dates of its chunks (None when the announcement is undated)
     dates: dict[str, set[date | None]] = field(default_factory=dict)
 
@@ -86,6 +99,7 @@ def load_corpus(path: Path) -> Corpus:
             record = json.loads(line)
             corpus.n_chunks += 1
             corpus.texts[record["chunk_id"]] = record["text"]
+            corpus.fields[record["chunk_id"]] = shared_fields(record)
             released_on = sydney_date(parse_released(record.get("released_at")))
             corpus.dates.setdefault(record["asx_code"], set()).add(released_on)
     if not corpus.n_chunks:
