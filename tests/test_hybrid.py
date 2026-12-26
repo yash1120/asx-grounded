@@ -12,7 +12,7 @@ from qdrant_client.http.models import Distance, PointStruct, VectorParams
 from asx_grounded.config import get_settings
 from asx_grounded.ingestion.embed import Embedder
 from asx_grounded.models import RetrievedChunk
-from asx_grounded.retrieval.filters import _regex_filter
+from asx_grounded.retrieval.filters import MetadataFilter, _regex_filter
 from asx_grounded.retrieval.hybrid import RRF_K, HybridRetriever, _tokenize
 
 
@@ -300,3 +300,13 @@ def test_recency_question_pulls_in_a_newer_lower_ranked_announcement(tmp_path: P
     assert "NEW:0" not in _ids(retriever.retrieve("the dividend", k=4))
     recent = retriever.retrieve("the latest dividend", k=4)
     assert "NEW:0" in _ids(recent) and len(recent) == 4
+
+
+@pytest.mark.parametrize("stale_id", ["DELETED:0", "CBA_0:0"])
+def test_stale_vector_hit_does_not_displace_a_live_match(
+    retriever: HybridRetriever, monkeypatch: pytest.MonkeyPatch, stale_id: str
+) -> None:
+    # One id is gone locally; the other is here but belongs to a company outside the filter.
+    monkeypatch.setattr(retriever, "_vector_search", lambda *_: [(stale_id, 0.9)])
+    result = retriever.search("iron ore", k=1, mfilter=MetadataFilter(asx_codes={"BHP"}))
+    assert _ids(result.chunks) == {"BHP_2:0"}

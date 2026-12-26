@@ -227,4 +227,12 @@ def _answer_version(req: QueryRequest) -> str:
         req.verify_with_llm,
         # "latest" and "last month" move with the date; filters resolve them in Sydney time.
         datetime.now(filters.SYDNEY).date(),
+        *_filter_scope(req.question),
     )
+
+
+def _filter_scope(question: str) -> tuple[object, ...]:
+    """What the question filters to. The cache key ignores case, but "ASX:ALL" and "asx:all" differ here."""
+    known_codes = _State.retriever.known_codes if _State.retriever is not None else ()
+    f = filters._regex_filter(question, known_codes)
+    return sorted(f.asx_codes), f.released_after, f.released_before, filters._needs_llm(question, f)

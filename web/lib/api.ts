@@ -78,6 +78,7 @@ export type Verdict = {
   hallucination?: boolean | null;
   factually_correct?: boolean | null;
   refusal_correct?: boolean | null;
+  format_compliant?: boolean | null;
   citation_accuracy?: Maybe;
   citation_recall?: Maybe;
   latency_ms?: Maybe;
